@@ -8,7 +8,7 @@ import { randomUUID } from "crypto";
 import { normalizeOtelId } from "./ids";
 import { parseOtlpRequest } from "./parse";
 import { decodeOtlpProtobuf } from "./otlp-protobuf";
-import { upsertRun, insertSpan, upsertEventSpan, findRunByEventId, adoptRunByEventId, getRuns, getRunWithSpans, getRunsByConvoId, clearAll, upsertLiveEvent, getLiveEvents, cacheSavedRun, getCachedRun, deleteCachedRun, deleteRun, getSpanMeta, getSpanById, getSpanPayloadColumn, getSpanContext, getMostRecentlyTouchedRun, getRunById, getRunOutline, listSpansFiltered, searchRun, tailLiveEvents, listSavedEvents, getSavedEvent, upsertSavedEvent, patchSavedEvent, deleteSavedEvent, listSavedFolders, ensureSavedFolder, deleteSavedFolder, queryTraces, type SavedEventRow } from "./db";
+import { upsertRun, insertSpan, upsertEventSpan, findRunByEventId, adoptRunByEventId, getRuns, getRunWithSpans, getRunsByConvoId, clearAll, upsertLiveEvent, getLiveEvents, cacheSavedRun, getCachedRun, deleteCachedRun, deleteRun, getSpanMeta, getSpanById, getSpanPayloadColumn, getSpanContext, getMostRecentlyTouchedRun, getRunById, getRunOutline, listSpansFiltered, searchRun, tailLiveEvents, listSavedEvents, getSavedEvent, upsertSavedEvent, patchSavedEvent, deleteSavedEvent, listSavedFolders, ensureSavedFolder, deleteSavedFolder, queryTraces, listWorkspaces, createWorkspace, updateWorkspace, archiveWorkspace, getDefaultWorkspaceId, getWorkspace, createWorkspaceWriteKey, listWorkspaceWriteKeys, revokeWorkspaceWriteKey, resolveWorkspaceWriteKey, type SavedEventRow } from "./db";
 import { sliceSpanPayload } from "./payload-slice";
 import { detectSubAgents } from "./agents";
 import { applyProviderOptions, detectProvider, getProviderBaseURL, getProviderHeaders } from "./provider-options";
@@ -45,6 +45,7 @@ import {
 } from "./claude-ask-user-question";
 import { createViewingRegistry } from "./viewing-registry";
 import { isLoopbackRemoteAddress } from "./local-access";
+import { createAuthCookieValue, featureDisabled, hasPassword, isAgentReplayEnabled, isServerMode, loadWorkshopConfig, parseCookies, verifyAuthCookieValue } from "./workshop-config";
 import {
   createAnnotation,
   deleteAnnotation,
@@ -58,6 +59,21 @@ import { replayDefaultDemoTraces } from "./demo-traces";
 
 function parseAnnotationSource(value: unknown): AnnotationSource | null {
   return value === "user" || value === "claude-code" || value === "codex" ? value : null;
+}
+
+type WorkshopRequest = express.Request & {
+  workspaceId?: string;
+  writeKeyId?: string;
+};
+
+function getRequestWorkspaceId(req: express.Request): string {
+  return (req as WorkshopRequest).workspaceId ?? getDefaultWorkspaceId();
+}
+
+function getBearerToken(req: express.Request): string | null {
+  const auth = req.header("authorization")?.trim();
+  if (auth?.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim();
+  return req.header("x-raindrop-write-key")?.trim() || req.header("x-rd-write-key")?.trim() || null;
 }
 
 function getStringMetadata(
@@ -395,24 +411,40 @@ function demoChatHtml(): string {
 export async function createServer(port: number) {
   const app = express();
   const server = http.createServer(app);
+  const serverMode = isServerMode();
   const wss = new WebSocketServer({
     server,
     path: "/ws",
     verifyClient: (info, done) => {
-      done(
-        isLoopbackRemoteAddress(info.req.socket.remoteAddress) &&
-          isAllowedLocalAccess(info.req.headers.host, info.origin || info.req.headers.origin),
-        403,
-        "Forbidden",
-      );
+      if (!serverMode && (
+        !isLoopbackRemoteAddress(info.req.socket.remoteAddress) ||
+        !isAllowedLocalAccess(info.req.headers.host, info.origin || info.req.headers.origin)
+      )) {
+        done(false, 403, "Forbidden");
+        return;
+      }
+      const password = loadWorkshopConfig().password;
+      if (password) {
+        const cookie = parseCookies(info.req.headers.cookie).rd_workshop_auth;
+        if (!verifyAuthCookieValue(cookie, password)) {
+          done(false, 401, "Unauthorized");
+          return;
+        }
+      }
+      done(true);
     },
   });
 
   const clients = new Set<WebSocket>();
+  const clientWorkspaces = new Map<WebSocket, string>();
 
-  function broadcast(event: string, data: any) {
+  function broadcast(event: string, data: any, workspaceId?: string) {
     const msg = JSON.stringify({ event, data });
-    for (const ws of clients) { if (ws.readyState === WebSocket.OPEN) ws.send(msg); }
+    for (const ws of clients) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (workspaceId && (clientWorkspaces.get(ws) ?? getDefaultWorkspaceId()) !== workspaceId) continue;
+      ws.send(msg);
+    }
   }
 
   const askUserQuestions = new AskUserQuestionBridge(broadcast);
@@ -431,10 +463,20 @@ export async function createServer(port: number) {
   }
 
   function activeWorkspaceOrError(res: express.Response): ActiveWorkspace | null {
+    if (!isAgentReplayEnabled()) {
+      featureDisabled(res);
+      return null;
+    }
     const workspace = getActiveWorkspace();
     if (workspace) return workspace;
     res.status(409).json({ error: ACTIVE_WORKSPACE_MISSING_MESSAGE });
     return null;
+  }
+
+  function localOnlyEnabled(res: express.Response): boolean {
+    if (isAgentReplayEnabled()) return true;
+    featureDisabled(res);
+    return false;
   }
 
   function rememberClaudeLoadout(event: unknown) {
@@ -469,15 +511,16 @@ export async function createServer(port: number) {
   wss.on("connection", (ws) => {
     const wsId = randomUUID();
     clients.add(ws);
-    if (latestClaudeLoadout) {
+    clientWorkspaces.set(ws, getDefaultWorkspaceId());
+    if (isAgentReplayEnabled() && latestClaudeLoadout) {
       ws.send(JSON.stringify({ event: "claude_loadout", data: latestClaudeLoadout }));
     }
     ws.send(JSON.stringify({ event: "agent_provider", data: { provider: agentProvider } }));
-    const workspace = getActiveWorkspace();
+    const workspace = isAgentReplayEnabled() ? getActiveWorkspace() : null;
     if (workspace) {
       ws.send(JSON.stringify({ event: "agent_loadout", data: currentLoadout(workspace) }));
     }
-    for (const pending of askUserQuestions.active()) {
+    for (const pending of isAgentReplayEnabled() ? askUserQuestions.active() : []) {
       ws.send(JSON.stringify({ event: "claude_ask_user_question", data: pending }));
     }
     ws.on("message", (raw) => {
@@ -488,10 +531,21 @@ export async function createServer(port: number) {
         const runId = typeof msg.run_id === "string" && msg.run_id ? msg.run_id : null;
         const selectedSpanId = typeof msg.span_id === "string" && msg.span_id ? msg.span_id : null;
         viewingRegistry.update(wsId, runId, selectedSpanId);
+      } else if (msg.type === "workspace_select") {
+        const workspaceId = typeof msg.workspace_id === "string" && msg.workspace_id ? msg.workspace_id : getDefaultWorkspaceId();
+        const workspace = getWorkspace(workspaceId);
+        if (!workspace || workspace.archived_at != null) {
+          ws.send(JSON.stringify({ event: "error", data: { code: "workspace_not_found" } }));
+          return;
+        }
+        clientWorkspaces.set(ws, workspaceId);
+      } else if (!isAgentReplayEnabled() && typeof msg.type === "string" && (msg.type.includes("agent") || msg.type.includes("replay"))) {
+        ws.send(JSON.stringify({ event: "error", data: { code: "feature_disabled" } }));
       }
     });
     ws.on("close", () => {
       clients.delete(ws);
+      clientWorkspaces.delete(ws);
       viewingRegistry.unregister(wsId);
     });
   });
@@ -510,6 +564,7 @@ export async function createServer(port: number) {
   // Workshop is a local control plane. Enforce loopback at the socket layer so
   // spoofable Host/Origin headers cannot turn a broad listener into LAN access.
   app.use((req, res, next) => {
+    if (serverMode) return next();
     if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
       return res.status(403).json({ error: "forbidden" });
     }
@@ -524,7 +579,7 @@ export async function createServer(port: number) {
     (req, res, next) => {
       const origin = firstHeader(req.headers.origin);
       const corsOrigin = allowedIngestCorsOrigin(req.headers.origin);
-      if (!isAllowedLocalAccess(req.headers.host, undefined) || (origin && !corsOrigin)) {
+      if (!serverMode && (!isAllowedLocalAccess(req.headers.host, undefined) || (origin && !corsOrigin))) {
         return res.status(403).json({ error: "forbidden" });
       }
       if (corsOrigin) res.setHeader("Access-Control-Allow-Origin", corsOrigin);
@@ -540,6 +595,7 @@ export async function createServer(port: number) {
   // send Origin/Host so they pass through unaffected.
   app.use((req, res, next) => {
     if (INGEST_PATHS.has(req.path)) return next();
+    if (serverMode) return next();
     if (!isAllowedLocalAccess(req.headers.host, req.headers.origin)) {
       return res.status(403).json({ error: "forbidden" });
     }
@@ -550,6 +606,42 @@ export async function createServer(port: number) {
   // Accept protobuf bodies so Traceloop OTLP exports aren't silently dropped
   app.use(express.raw({ limit: "50mb", type: "application/x-protobuf" }));
 
+  app.use((req: WorkshopRequest, res, next) => {
+    if (!INGEST_PATHS.has(req.path)) return next();
+    if (!serverMode) {
+      req.workspaceId = getDefaultWorkspaceId();
+      return next();
+    }
+    const rawKey = getBearerToken(req);
+    if (!rawKey) return res.status(401).json({ error: "RAINDROP_WRITE_KEY required" });
+    const resolved = resolveWorkspaceWriteKey(rawKey);
+    if (!resolved) return res.status(401).json({ error: "invalid or revoked RAINDROP_WRITE_KEY" });
+    req.workspaceId = resolved.workspace_id;
+    req.writeKeyId = resolved.key_id;
+    next();
+  });
+
+  app.use((req: WorkshopRequest, res, next) => {
+    if (INGEST_PATHS.has(req.path) || req.path === "/health" || req.path.startsWith("/api/auth")) return next();
+    const headerWorkspace = req.header("x-raindrop-workspace-id")?.trim();
+    if (headerWorkspace) {
+      const workspace = getWorkspace(headerWorkspace);
+      if (!workspace || workspace.archived_at != null) return res.status(404).json({ error: "workspace not found" });
+      req.workspaceId = workspace.id;
+    } else {
+      req.workspaceId = getDefaultWorkspaceId();
+    }
+    next();
+  });
+
+  app.use((req, res, next) => {
+    const password = loadWorkshopConfig().password;
+    if (!password || !req.path.startsWith("/api") || req.path === "/health" || req.path.startsWith("/api/auth") || INGEST_PATHS.has(req.path)) return next();
+    const cookie = parseCookies(req.headers.cookie).rd_workshop_auth;
+    if (verifyAuthCookieValue(cookie, password)) return next();
+    return res.status(401).json({ error: "unauthorized" });
+  });
+
   server.on("close", () => {
     askUserQuestions.closeAll();
   });
@@ -557,6 +649,86 @@ export async function createServer(port: number) {
   // Health check endpoint — used by SDKs to auto-detect a running debugger
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "workshop", port, pid: process.pid });
+  });
+
+  app.get("/api/auth/status", (req, res) => {
+    const password = loadWorkshopConfig().password;
+    const authenticated = password
+      ? verifyAuthCookieValue(parseCookies(req.headers.cookie).rd_workshop_auth, password)
+      : true;
+    res.json({ password_required: !!password, authenticated });
+  });
+
+  app.post("/api/auth/login", (req, res) => {
+    const password = loadWorkshopConfig().password;
+    if (!password) { res.json({ ok: true }); return; }
+    if (req.body?.password !== password) {
+      res.status(401).json({ error: "invalid password" });
+      return;
+    }
+    res.setHeader("Set-Cookie", `rd_workshop_auth=${encodeURIComponent(createAuthCookieValue(password))}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/auth/logout", (_req, res) => {
+    res.setHeader("Set-Cookie", "rd_workshop_auth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    res.json({ ok: true });
+  });
+
+  app.get("/api/workspaces", (_req, res) => {
+    res.json({ workspaces: listWorkspaces() });
+  });
+
+  app.post("/api/workspaces", (req, res) => {
+    const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+    if (!name) { res.status(400).json({ error: "name required" }); return; }
+    res.status(201).json({ workspace: createWorkspace({ name, description: typeof req.body?.description === "string" ? req.body.description : null }) });
+  });
+
+  app.get("/api/workspaces/:workspaceId", (req, res) => {
+    const workspace = getWorkspace(req.params.workspaceId);
+    if (!workspace || workspace.archived_at != null) { res.status(404).json({ error: "workspace not found" }); return; }
+    res.json({ workspace });
+  });
+
+  app.patch("/api/workspaces/:workspaceId", (req, res) => {
+    const workspace = updateWorkspace(req.params.workspaceId, {
+      name: typeof req.body?.name === "string" ? req.body.name : undefined,
+      description: Object.prototype.hasOwnProperty.call(req.body ?? {}, "description") && typeof req.body?.description === "string" ? req.body.description : undefined,
+    });
+    if (!workspace) { res.status(404).json({ error: "workspace not found" }); return; }
+    broadcast("workspace_updated", workspace);
+    res.json({ workspace });
+  });
+
+  app.delete("/api/workspaces/:workspaceId", (req, res) => {
+    if (!archiveWorkspace(req.params.workspaceId)) { res.status(400).json({ error: "workspace cannot be archived" }); return; }
+    broadcast("workspace_archived", { id: req.params.workspaceId });
+    res.json({ ok: true });
+  });
+
+  app.get("/api/workspaces/:workspaceId/write-keys", (req, res) => {
+    res.json({ keys: listWorkspaceWriteKeys(req.params.workspaceId) });
+  });
+
+  app.post("/api/workspaces/:workspaceId/write-keys", (req, res) => {
+    try {
+      const label = typeof req.body?.label === "string" ? req.body.label : "Default key";
+      const key = createWorkspaceWriteKey(req.params.workspaceId, label);
+      broadcast("workspace_keys_updated", { workspace_id: req.params.workspaceId });
+      res.status(201).json({ key });
+    } catch (err) {
+      res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete("/api/workspaces/:workspaceId/write-keys/:keyId", (req, res) => {
+    if (!revokeWorkspaceWriteKey(req.params.workspaceId, req.params.keyId)) {
+      res.status(404).json({ error: "write key not found" });
+      return;
+    }
+    broadcast("workspace_keys_updated", { workspace_id: req.params.workspaceId });
+    res.json({ ok: true });
   });
 
   app.get("/demo-chat", (_req, res) => {
@@ -588,6 +760,7 @@ export async function createServer(port: number) {
   // Shared OTLP trace ingestion handler
   function ingestTraces(req: any, res: any) {
     try {
+      const workspaceId = getRequestWorkspaceId(req);
       let body = req.body;
       if (Buffer.isBuffer(body)) {
         try {
@@ -627,8 +800,8 @@ export async function createServer(port: number) {
           user_id: traceSpans.find(s => s.userId)?.userId,
           convo_id: traceSpans.find(s => s.convoId)?.convoId,
           started_at: minStart || now, last_updated_at: maxEnd || now,
-        });
-        if (eventId) adoptRunByEventId(eventId, traceId);
+        }, workspaceId);
+        if (eventId) adoptRunByEventId(eventId, traceId, workspaceId);
 
         for (const s of traceSpans) {
           insertSpan({
@@ -643,7 +816,7 @@ export async function createServer(port: number) {
         }
 
         if (eventId && minStart) {
-          const synth = getSpanById(`evt_${eventId}`);
+          const synth = getSpanById(`evt_${eventId}`, workspaceId);
           if (synth) {
             upsertEventSpan({
               id: synth.id,
@@ -659,7 +832,7 @@ export async function createServer(port: number) {
         updatedRunIds.push(traceId);
       }
 
-      broadcast("spans", { runIds: updatedRunIds, count: spans.length });
+      broadcast("spans", { runIds: updatedRunIds, count: spans.length }, workspaceId);
       res.json({ ok: true, spansIngested: spans.length });
     } catch (err) {
       console.error("[workshop] Error ingesting:", err);
@@ -675,6 +848,7 @@ export async function createServer(port: number) {
 
   app.post("/v1/live", (req, res) => {
     try {
+      const workspaceId = getRequestWorkspaceId(req);
       const { traceId, spanId, type, content, timestamp, metadata } = req.body;
       const normalizedTraceId =
         typeof traceId === "string" ? normalizeOtelId(traceId, 16) ?? traceId : undefined;
@@ -697,7 +871,7 @@ export async function createServer(port: number) {
         content,
         timestamp: ts,
         metadata,
-      });
+      }, workspaceId);
       upsertRun({
         id: normalizedTraceId,
         event_id: eventId,
@@ -706,8 +880,8 @@ export async function createServer(port: number) {
         convo_id: getStringMetadata(metadata, "convoId"),
         started_at: ts,
         last_updated_at: ts,
-      });
-      if (eventId) adoptRunByEventId(eventId, normalizedTraceId);
+      }, workspaceId);
+      if (eventId) adoptRunByEventId(eventId, normalizedTraceId, workspaceId);
       broadcast("live", {
         traceId: normalizedTraceId,
         spanId: normalizedSpanId,
@@ -715,7 +889,7 @@ export async function createServer(port: number) {
         content,
         timestamp: ts,
         metadata,
-      });
+      }, workspaceId);
       res.json({ ok: true });
     } catch (err) {
       console.error("[workshop] Error:", err);
@@ -726,6 +900,7 @@ export async function createServer(port: number) {
   // Accept Raindrop event endpoints in local-only workflows so example apps can
   // point their SDK endpoint at the debugger without a real backend.
   app.post("/v1/events/track_partial", (req, res) => {
+    const workspaceId = getRequestWorkspaceId(req);
     const body = req.body ?? {};
     const traceId = getTraceIdFromPartialEvent(body);
     const eventId =
@@ -738,7 +913,7 @@ export async function createServer(port: number) {
     // Resolve which run owns this partial event.
     // Priority: trace_id (from finish) > existing run looked up by event_id > new run keyed by event_id.
     // OTLP ingest calls adoptRunByEventId to merge event_id-keyed runs into the real trace.
-    const existingRun = eventId ? findRunByEventId(eventId) : null;
+    const existingRun = eventId ? findRunByEventId(eventId, workspaceId) : null;
     const runId = traceId ?? existingRun?.id ?? eventId;
     if (!runId) { res.json({ success: true }); return; }
 
@@ -756,7 +931,7 @@ export async function createServer(port: number) {
         ? (body.properties as Record<string, unknown>)
         : undefined;
     if (incomingProps) {
-      const existing = (getRunById(runId) as { metadata?: string | null } | null)?.metadata;
+      const existing = (getRunById(runId, workspaceId) as { metadata?: string | null } | null)?.metadata;
       let base: Record<string, unknown> = {};
       if (typeof existing === "string" && existing) {
         try {
@@ -795,8 +970,8 @@ export async function createServer(port: number) {
       started_at: now,
       last_updated_at: now,
       metadata: metadataJson,
-    });
-    if (traceId && eventId) adoptRunByEventId(eventId, traceId);
+    }, workspaceId);
+    if (traceId && eventId) adoptRunByEventId(eventId, traceId, workspaceId);
 
     if (aiData && eventId) {
       const input = typeof aiData.input === "string" ? aiData.input : aiData.input != null ? JSON.stringify(aiData.input) : null;
@@ -808,7 +983,7 @@ export async function createServer(port: number) {
         // flushes a single partial at finish() rather than one at begin()
         // and one at finish()) would park the span at the trailing edge and
         // sort the user message after the tool calls it preceded.
-        const runStartedAt = getRunById(runId)?.started_at ?? now;
+        const runStartedAt = getRunById(runId, workspaceId)?.started_at ?? now;
         const start = Math.min(runStartedAt, now);
         upsertEventSpan({
           id: `evt_${eventId}`,
@@ -823,7 +998,7 @@ export async function createServer(port: number) {
           duration_ms: Math.max(0, now - start),
           model: aiData.model ?? undefined,
         });
-        broadcast("spans", { runIds: [runId], count: 1 });
+        broadcast("spans", { runIds: [runId], count: 1 }, workspaceId);
       }
     }
     res.json({ success: true });
@@ -848,10 +1023,10 @@ export async function createServer(port: number) {
   app.get("/api/runs", (req, res) => {
     const raw = Number(req.query.limit);
     const limit = Number.isFinite(raw) && raw > 0 ? Math.min(Math.floor(raw), 5000) : 5000;
-    res.json(getRuns(limit));
+    res.json(getRuns(limit, getRequestWorkspaceId(req)));
   });
-  app.get("/api/runs/active", (_req, res) => {
-    const run = getMostRecentlyTouchedRun();
+  app.get("/api/runs/active", (req, res) => {
+    const run = getMostRecentlyTouchedRun(getRequestWorkspaceId(req));
     if (!run) { res.status(404).json({ error: "No runs yet" }); return; }
     res.json(run);
   });
@@ -865,6 +1040,7 @@ export async function createServer(port: number) {
       res.json(queryTraces(body.sql, {
         limit: typeof body.limit === "number" ? body.limit : undefined,
         maxBytes: typeof body.max_bytes === "number" ? body.max_bytes : undefined,
+        workspaceId: getRequestWorkspaceId(req),
       }));
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -875,22 +1051,25 @@ export async function createServer(port: number) {
     for (const ws of clients) { if (ws.readyState === WebSocket.OPEN) { connected = true; break; } }
     res.json({ connected });
   });
-  app.get("/api/ui/viewing", (_req, res) => {
+  app.get("/api/ui/viewing", (req, res) => {
     const view = viewingRegistry.getMostRecentView();
     if (!view || !view.run_id) { res.status(404).json({ error: "No UI reporting a view" }); return; }
     // Hydrate with the run row + size hints so MCP get_current_run can size the trace upfront.
     // Fall back to the minimal shape if the registry knows the run_id but the row hasn't been
     // inserted yet (race during stream startup). Always include `run_id` so callers don't have
     // to branch on response shape.
-    const run = getRunById(view.run_id) as any;
-    const selectedSpan = view.selected_span_id ? getSpanById(view.selected_span_id) : null;
+    const workspaceId = getRequestWorkspaceId(req);
+    const run = getRunById(view.run_id, workspaceId) as any;
+    const selectedSpan = view.selected_span_id ? getSpanById(view.selected_span_id, workspaceId) : null;
     const selected_span = selectedSpan?.run_id === view.run_id ? selectedSpan : null;
     if (run) { res.json({ ...run, run_id: view.run_id, selected_span_id: view.selected_span_id, selected_span, ts: view.ts }); return; }
     res.json({ run_id: view.run_id, selected_span_id: view.selected_span_id, selected_span, ts: view.ts });
   });
   app.post("/api/agent-ui/commands", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    const command = canonicalizeAgentUiCommand(body as Record<string, unknown>);
+    const workspaceId = getRequestWorkspaceId(req);
+    const command = canonicalizeAgentUiCommand(body as Record<string, unknown>, workspaceId);
     if (!command) {
       res.status(400).json({ error: "Unknown or ambiguous run_id" });
       return;
@@ -901,7 +1080,8 @@ export async function createServer(port: number) {
       typeof command.note === "string"
     ) {
       try {
-        const annotation = createAnnotation({
+      const annotation = createAnnotation({
+          workspace_id: workspaceId,
           run_id: command.run_id,
           span_id: typeof command.span_id === "string" ? command.span_id : null,
           kind: "note",
@@ -913,14 +1093,14 @@ export async function createServer(port: number) {
           run_id: annotation.run_id,
           span_id: annotation.span_id,
           annotation,
-        });
+        }, workspaceId);
       } catch {}
     }
-    broadcast("agent_ui_command", command);
+    broadcast("agent_ui_command", command, getRequestWorkspaceId(req));
     res.json({ ok: true, command });
   });
   app.get("/api/spans/:id", (req, res) => {
-    const row = getSpanMeta(req.params.id) as any;
+    const row = getSpanMeta(req.params.id, getRequestWorkspaceId(req)) as any;
     if (!row) { res.status(404).json({ error: "Span not found" }); return; }
     const { input_head, output_head, input_chars, output_chars, ...rest } = row;
     res.json({
@@ -936,7 +1116,7 @@ export async function createServer(port: number) {
     if (target !== "input" && target !== "output") {
       res.status(400).json({ error: "target must be input or output" }); return;
     }
-    const payload = getSpanPayloadColumn(req.params.id, target);
+    const payload = getSpanPayloadColumn(req.params.id, target, getRequestWorkspaceId(req));
     if (payload === null) { res.status(404).json({ error: "Span not found" }); return; }
     const opts: any = { payload };
     if (typeof req.query.jsonpath === "string" && req.query.jsonpath) opts.jsonpath = req.query.jsonpath;
@@ -978,30 +1158,31 @@ export async function createServer(port: number) {
       after = n;
     }
     const includeParent = req.query.include_parent !== "false";
-    const out = getSpanContext(req.params.id, { before, after, includeParent });
+    const out = getSpanContext(req.params.id, { before, after, includeParent }, getRequestWorkspaceId(req));
     if (!out) { res.status(404).json({ error: "Span not found" }); return; }
     res.json(out);
   });
-  app.get("/api/convo/:convoId", (req, res) => res.json(getRunsByConvoId(req.params.convoId)));
+  app.get("/api/convo/:convoId", (req, res) => res.json(getRunsByConvoId(req.params.convoId, getRequestWorkspaceId(req))));
   // Regex route so run IDs containing ':', '/', or '.' aren't parsed as Express path-param separators
   app.get(/^\/api\/runs\/detail\/(.+)$/, (req, res) => {
     const id = (req.params as unknown as string[])[0];
-    const { run, spans } = getRunWithSpans(id);
+    const workspaceId = getRequestWorkspaceId(req);
+    const { run, spans } = getRunWithSpans(id, workspaceId);
     if (!run || spans.length === 0) {
       // Fall back to saved run cache
-      const cached = getCachedRun(id);
+      const cached = getCachedRun(id, workspaceId);
       if (cached) {
         try { const data = JSON.parse(cached); if (data.run) { res.json(data); return; } } catch {}
       }
       if (!run) { res.status(404).json({ error: "Not found" }); return; }
     }
     const subAgents = detectSubAgents(spans as any);
-    res.json({ run, spans, liveEvents: getLiveEvents(id), subAgents });
+    res.json({ run, spans, liveEvents: getLiveEvents(id, workspaceId), subAgents });
   });
   app.get("/api/runs/:id/outline", (req, res) => {
     const previewRaw = Number(req.query.payload_preview_chars ?? 80);
     const preview = Number.isFinite(previewRaw) ? previewRaw : 80;
-    const out = getRunOutline(req.params.id, preview);
+    const out = getRunOutline(req.params.id, preview, getRequestWorkspaceId(req));
     if (!out.run) { res.status(404).json({ error: "Not found" }); return; }
     res.json(out);
   });
@@ -1021,6 +1202,7 @@ export async function createServer(port: number) {
     }
     const sort = req.query.sort;
     if (typeof sort === "string") opts.sort = sort;
+    if (!getRunById(req.params.id, getRequestWorkspaceId(req))) { res.status(404).json({ error: "Not found" }); return; }
     res.json(listSpansFiltered(req.params.id, opts));
   });
   app.get("/api/runs/:id/search", (req, res) => {
@@ -1049,6 +1231,7 @@ export async function createServer(port: number) {
       }
       opts.max_matches = n;
     }
+    if (!getRunById(req.params.id, getRequestWorkspaceId(req))) { res.status(404).json({ error: "Not found" }); return; }
     try { res.json(searchRun(req.params.id, opts)); }
     catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -1071,11 +1254,12 @@ export async function createServer(port: number) {
       }
       opts.limit = n;
     }
-    res.json(tailLiveEvents(req.params.id, opts));
+    res.json(tailLiveEvents(req.params.id, opts, getRequestWorkspaceId(req)));
   });
-  app.post("/api/clear", (_req, res) => { clearAll(); broadcast("clear", {}); res.json({ ok: true }); });
+  app.post("/api/clear", (req, res) => { const workspaceId = getRequestWorkspaceId(req); clearAll(workspaceId); broadcast("clear", {}, workspaceId); res.json({ ok: true }); });
 
   app.get("/api/workspace/active", (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = getActiveWorkspace();
     if (!workspace) {
       res.status(404).json({ error: ACTIVE_WORKSPACE_MISSING_MESSAGE });
@@ -1085,6 +1269,7 @@ export async function createServer(port: number) {
   });
 
   app.get("/api/workspace/registered", (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const active = getActiveWorkspace();
     const byCwd = new Map<string, { cwd: string; agents: string[]; active: boolean }>();
     const add = (cwd: string | null | undefined, agent?: string) => {
@@ -1118,6 +1303,7 @@ export async function createServer(port: number) {
   });
 
   app.post("/api/workspace/active", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const cwd = (req.body as Record<string, unknown> | null)?.cwd;
     if (typeof cwd !== "string" || !cwd.trim()) {
       res.status(400).json({ error: "cwd required" });
@@ -1142,10 +1328,12 @@ export async function createServer(port: number) {
   });
 
   app.get("/api/agent/provider", (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     res.json({ provider: agentProvider });
   });
 
   app.post("/api/agent/provider", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const provider = parseAgentProvider((req.body as Record<string, unknown> | null)?.provider);
     if (!provider) {
       res.status(400).json({ error: "provider must be 'claude' or 'codex'" });
@@ -1159,6 +1347,7 @@ export async function createServer(port: number) {
   });
 
   app.get("/api/agent/sessions", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = activeWorkspaceOrError(res);
     if (!workspace) return;
     const requestedProvider = req.query.provider === undefined
@@ -1177,12 +1366,14 @@ export async function createServer(port: number) {
   });
 
   app.get("/api/agent/loadout", (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = activeWorkspaceOrError(res);
     if (!workspace) return;
     res.json(currentLoadout(workspace));
   });
 
   app.get("/api/agent/sessions/:id", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = activeWorkspaceOrError(res);
     if (!workspace) return;
     if (agentProvider === "codex") {
@@ -1203,6 +1394,7 @@ export async function createServer(port: number) {
   });
 
   app.post("/api/agent/messages", async (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const { content, session_id, run_id, client_message_id } = req.body ?? {};
     if (typeof content !== "string" || !content.trim()) {
       res.status(400).json({ error: "content required" });
@@ -1316,12 +1508,14 @@ export async function createServer(port: number) {
   });
 
   app.get("/api/claude/sessions", (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = activeWorkspaceOrError(res);
     if (!workspace) return;
     res.json(listClaudeSessions(workspace.cwd));
   });
 
   app.get("/api/claude/loadout", (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = activeWorkspaceOrError(res);
     if (!workspace) return;
     if (!latestClaudeLoadout) {
@@ -1331,6 +1525,7 @@ export async function createServer(port: number) {
   });
 
   app.get("/api/claude/sessions/:id", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const workspace = activeWorkspaceOrError(res);
     if (!workspace) return;
     const session = getClaudeSession(workspace.cwd, req.params.id);
@@ -1342,6 +1537,7 @@ export async function createServer(port: number) {
   });
 
   app.post("/api/claude/ask-user-question/hook", async (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const hookInput = parseAskUserQuestionHookInput(req.body);
     if (!hookInput) {
       res.status(400).json({ error: "AskUserQuestion tool_input.questions required" });
@@ -1355,6 +1551,7 @@ export async function createServer(port: number) {
   });
 
   app.post("/api/claude/ask-user-question/:id/answer", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const answers = parseAnswerMap((req.body as Record<string, unknown> | null)?.answers);
     if (!answers) {
       res.status(400).json({ error: "answers must be a non-empty string map" });
@@ -1368,6 +1565,7 @@ export async function createServer(port: number) {
   });
 
   app.post("/api/claude/messages", async (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const { content, session_id, run_id, client_message_id } = req.body ?? {};
     if (typeof content !== "string" || !content.trim()) {
       res.status(400).json({ error: "content required" });
@@ -1456,6 +1654,8 @@ export async function createServer(port: number) {
 
   app.get("/api/status", (_req, res) => {
     res.json({
+      mode: serverMode ? "server" : "local",
+      agent_replay_enabled: isAgentReplayEnabled(),
       agent_provider: agentProvider,
       agent: {
         provider: agentProvider,
@@ -1543,7 +1743,7 @@ export async function createServer(port: number) {
       res.status(400).json({ error: "run_id required" });
       return;
     }
-    res.json(getAnnotationsByRun(runId));
+    res.json(getAnnotationsByRun(runId, getRequestWorkspaceId(req)));
   });
 
   app.post("/api/annotations", (req, res) => {
@@ -1568,6 +1768,7 @@ export async function createServer(port: number) {
     }
     try {
       const annotation = createAnnotation({
+        workspace_id: getRequestWorkspaceId(req),
         run_id: body.run_id,
         span_id: typeof body.span_id === "string" ? body.span_id : null,
         kind: body.kind as AnnotationKind,
@@ -1579,7 +1780,7 @@ export async function createServer(port: number) {
         run_id: annotation.run_id,
         span_id: annotation.span_id,
         annotation,
-      });
+      }, getRequestWorkspaceId(req));
       res.status(201).json(annotation);
     } catch (err) {
       if (err instanceof InvalidAnnotationError) {
@@ -1592,13 +1793,13 @@ export async function createServer(port: number) {
 
   app.delete("/api/annotations/:id", (req, res) => {
     try {
-      const removed = deleteAnnotation(req.params.id);
+      const removed = deleteAnnotation(req.params.id, getRequestWorkspaceId(req));
       broadcast("annotation", {
         op: "delete",
         run_id: removed.run_id,
         span_id: removed.span_id,
         annotation: removed,
-      });
+      }, getRequestWorkspaceId(req));
       res.json({ ok: true });
     } catch (err) {
       if (err instanceof AnnotationNotFoundError) {
@@ -1611,8 +1812,9 @@ export async function createServer(port: number) {
 
   app.delete("/api/runs/:id", (req, res) => {
     try {
-      deleteRun(req.params.id);
-      broadcast("spans", { runIds: [req.params.id] });
+      const workspaceId = getRequestWorkspaceId(req);
+      deleteRun(req.params.id, workspaceId);
+      broadcast("spans", { runIds: [req.params.id] }, workspaceId);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: String(err) });
@@ -1622,47 +1824,48 @@ export async function createServer(port: number) {
   // Saved run cache — persists across clears
   app.put(/^\/api\/saved-runs\/cache\/(.+)$/, (req, res) => {
     const id = (req.params as unknown as string[])[0];
-    cacheSavedRun(id, JSON.stringify(req.body));
+    cacheSavedRun(id, JSON.stringify(req.body), getRequestWorkspaceId(req));
     res.json({ ok: true });
   });
   app.get(/^\/api\/saved-runs\/cache\/(.+)$/, (req, res) => {
     const id = (req.params as unknown as string[])[0];
-    const data = getCachedRun(id);
+    const data = getCachedRun(id, getRequestWorkspaceId(req));
     if (!data) { res.status(404).json({ error: "Not cached" }); return; }
     res.json(JSON.parse(data));
   });
   app.delete(/^\/api\/saved-runs\/cache\/(.+)$/, (req, res) => {
     const id = (req.params as unknown as string[])[0];
-    deleteCachedRun(id);
+    deleteCachedRun(id, getRequestWorkspaceId(req));
     res.json({ ok: true });
   });
 
   // Saved events index + folders — server-side store so saves are visible
   // across browsers (Cursor, Chrome, …) hitting the same workshop instance.
   app.get("/api/saved-runs", (_req, res) => {
-    res.json({ events: listSavedEvents(), folders: listSavedFolders() });
+    const req = _req as express.Request;
+    res.json({ events: listSavedEvents(getRequestWorkspaceId(req)), folders: listSavedFolders(getRequestWorkspaceId(req)) });
   });
 
-  app.get("/api/saved-runs/folders", (_req, res) => {
-    res.json({ folders: listSavedFolders() });
+  app.get("/api/saved-runs/folders", (req, res) => {
+    res.json({ folders: listSavedFolders(getRequestWorkspaceId(req)) });
   });
 
   app.post("/api/saved-runs/folders", (req, res) => {
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
     const color = typeof req.body?.color === "string" ? req.body.color : undefined;
     if (!name) { res.status(400).json({ error: "name required" }); return; }
-    res.json({ folder: ensureSavedFolder(name, color) });
+    res.json({ folder: ensureSavedFolder(name, color, getRequestWorkspaceId(req)) });
   });
 
   app.delete(/^\/api\/saved-runs\/folders\/(.+)$/, (req, res) => {
     const name = decodeURIComponent((req.params as unknown as string[])[0]);
-    deleteSavedFolder(name);
+    deleteSavedFolder(name, getRequestWorkspaceId(req));
     res.json({ ok: true });
   });
 
   app.get(/^\/api\/saved-runs\/events\/(.+)$/, (req, res) => {
     const id = (req.params as unknown as string[])[0];
-    const event = getSavedEvent(id);
+    const event = getSavedEvent(id, getRequestWorkspaceId(req));
     if (!event) { res.status(404).json({ error: "Not saved" }); return; }
     res.json({ event });
   });
@@ -1692,8 +1895,9 @@ export async function createServer(port: number) {
       source: body.source === "cloud" || body.source === "local" ? body.source : null,
       folder: typeof body.folder === "string" && body.folder ? body.folder : null,
     };
-    upsertSavedEvent(event);
-    if (event.folder) ensureSavedFolder(event.folder);
+    const workspaceId = getRequestWorkspaceId(req);
+    upsertSavedEvent(event, workspaceId);
+    if (event.folder) ensureSavedFolder(event.folder, undefined, workspaceId);
     res.json({ event });
   });
 
@@ -1711,16 +1915,18 @@ export async function createServer(port: number) {
     if (body.properties && typeof body.properties === "object" && !Array.isArray(body.properties)) {
       patch.properties = body.properties;
     }
-    const event = patchSavedEvent(id, patch);
+    const workspaceId = getRequestWorkspaceId(req);
+    const event = patchSavedEvent(id, patch, workspaceId);
     if (!event) { res.status(404).json({ error: "Not saved" }); return; }
-    if (event.folder) ensureSavedFolder(event.folder);
+    if (event.folder) ensureSavedFolder(event.folder, undefined, workspaceId);
     res.json({ event });
   });
 
   app.delete(/^\/api\/saved-runs\/events\/(.+)$/, (req, res) => {
     const id = (req.params as unknown as string[])[0];
-    deleteSavedEvent(id);
-    deleteCachedRun(id);
+    const workspaceId = getRequestWorkspaceId(req);
+    deleteSavedEvent(id, workspaceId);
+    deleteCachedRun(id, workspaceId);
     res.json({ ok: true });
   });
 
@@ -1731,6 +1937,7 @@ export async function createServer(port: number) {
       res.status(400).json({ error: "run and spans[] are required" });
       return;
     }
+    const workspaceId = getRequestWorkspaceId(req);
     upsertRun({
       id: run.id,
       name: run.name ?? null,
@@ -1740,7 +1947,7 @@ export async function createServer(port: number) {
       started_at: run.started_at ?? Date.now(),
       last_updated_at: run.last_updated_at ?? Date.now(),
       metadata: run.metadata ?? null,
-    });
+    }, workspaceId);
     for (const s of spans) {
       insertSpan({
         id: s.id, run_id: run.id, parent_span_id: s.parent_span_id ?? undefined,
@@ -1752,7 +1959,7 @@ export async function createServer(port: number) {
         attributes: s.attributes ?? undefined,
       });
     }
-    broadcast("spans", { runIds: [run.id] });
+    broadcast("spans", { runIds: [run.id] }, workspaceId);
     res.json({ ok: true, runId: run.id });
   });
 
@@ -1784,11 +1991,13 @@ export async function createServer(port: number) {
 
   // Agent config API
   app.get("/api/agents", async (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const discovered = await discoverReplayAgents();
     res.json({ ...loadAgentsConfig(), ...discovered });
   });
 
   app.put("/api/agents", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     try {
       const agents = saveAgentsConfig(req.body);
       // Notify any open Workshop UIs that the registry changed so the
@@ -1801,6 +2010,7 @@ export async function createServer(port: number) {
   });
 
   app.post("/api/agents/refresh", async (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     await discoverReplayAgents();
     const agents = loadAgentsConfig();
     broadcast("agents_updated", { agents });
@@ -1830,10 +2040,12 @@ export async function createServer(port: number) {
   }
 
   app.get("/api/agents/health", async (_req, res) => {
+    if (!localOnlyEnabled(res)) return;
     res.json(await probeAgentHealth());
   });
 
   app.post("/api/agents/ask", async (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const body = (req.body ?? {}) as Record<string, unknown>;
     const question = typeof body.question === "string" ? body.question.trim() : "";
     if (!question) {
@@ -1846,13 +2058,14 @@ export async function createServer(port: number) {
       : typeof body.runId === "string"
         ? body.runId
         : null;
-    const runId = requestedRunId ? resolveRunId(requestedRunId) : getMostRecentlyTouchedRun()?.id;
+    const workspaceId = getRequestWorkspaceId(req);
+    const runId = requestedRunId ? resolveRunId(requestedRunId, workspaceId) : getMostRecentlyTouchedRun(workspaceId)?.id;
     if (!runId) {
       res.status(404).json({ status: "missing_run", error: "No Workshop trace is selected or available." });
       return;
     }
 
-    const { run, spans } = getRunWithSpans(runId);
+    const { run, spans } = getRunWithSpans(runId, workspaceId);
     if (!run) {
       res.status(404).json({ status: "missing_run", run_id: runId, error: "Run not found." });
       return;
@@ -1962,6 +2175,7 @@ export async function createServer(port: number) {
 
   // Resolve agent context from a trace — returns the key/value pairs that would be sent to the agent
   app.post("/api/replay/context", (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const { runId, eventName } = req.body;
     if (!runId) { res.status(400).json({ error: "runId is required" }); return; }
     const agents = loadAgentsConfig();
@@ -1969,13 +2183,14 @@ export async function createServer(port: number) {
     const agentConfig = agents[name];
     const mapping = agentConfig?.prefillFromTrace ?? agentConfig?.contextFromTrace;
     if (!mapping) { res.json({ context: {}, mapping: {} }); return; }
-    const { spans } = getRunWithSpans(runId);
+    const { spans } = getRunWithSpans(runId, getRequestWorkspaceId(req));
     const context = extractContextFromTrace(spans, mapping);
     res.json({ context, mapping });
   });
 
   // Replay endpoint
   app.post("/api/replay", async (req, res) => {
+    if (!localOnlyEnabled(res)) return;
     const { runId, userMessage, model, systemPrompt, apiKey, openaiKey, maxIterations, contextOverrides } = req.body;
     if (!runId) { res.status(400).json({ error: "runId is required" }); return; }
 
@@ -2214,7 +2429,7 @@ function answerFromProviderResponse(body: Record<string, any> | null, text: stri
   return JSON.stringify(body, null, 2);
 }
 
-function canonicalizeAgentUiCommand(command: Record<string, unknown>): Record<string, unknown> | null {
+function canonicalizeAgentUiCommand(command: Record<string, unknown>, workspaceId = getDefaultWorkspaceId()): Record<string, unknown> | null {
   if (command.type === "open_filter") return command;
   if (
     command.type !== "navigate_to_run" &&
@@ -2223,15 +2438,15 @@ function canonicalizeAgentUiCommand(command: Record<string, unknown>): Record<st
     return null;
   }
   if (typeof command.run_id !== "string" || !command.run_id) return null;
-  const runId = resolveRunId(command.run_id);
+  const runId = resolveRunId(command.run_id, workspaceId);
   if (!runId) return null;
   return { ...command, run_id: runId };
 }
 
-function resolveRunId(input: string): string | null {
-  if (getRunById(input)) return input;
+function resolveRunId(input: string, workspaceId = getDefaultWorkspaceId()): string | null {
+  if (getRunById(input, workspaceId)) return input;
   if (input.length < 4) return null;
-  const matches = (getRuns() as Array<{ id: string }>).filter((run) => run.id.startsWith(input));
+  const matches = (getRuns(5000, workspaceId) as Array<{ id: string }>).filter((run) => run.id.startsWith(input));
   if (matches.length !== 1) return null;
   return matches[0].id;
 }

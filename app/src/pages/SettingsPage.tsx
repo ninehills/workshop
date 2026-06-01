@@ -4,6 +4,8 @@ import { C } from "../utils/colors";
 import { LocalAgentSetupCTA } from "../components/LocalAgentSetupCTA";
 import { SecretInput } from "../components/SecretInput";
 import { useWorkshopEvent } from "../hooks/use-workshop-ws";
+import { getSelectedWorkspaceId } from "../api/request";
+import { createWriteKey, listWriteKeys, type WorkspaceWriteKey } from "../api/workspaces";
 
 type Tab = "agents" | "keys" | "debug";
 
@@ -211,6 +213,16 @@ function KeysSection() {
   const [openaiKey, setOpenaiKey] = useState(() => localStorage.getItem("rd_openai_key") ?? "");
   const [raindropKey, setRaindropKey] = useState(() => localStorage.getItem("rd_raindrop_key") ?? "");
   const [queryKey, setQueryKey] = useState(() => localStorage.getItem("rd_query_key") ?? "");
+  const [writeKeys, setWriteKeys] = useState<WorkspaceWriteKey[]>([]);
+  const [rawKey, setRawKey] = useState<string | null>(null);
+  const workspaceId = getSelectedWorkspaceId();
+
+  const reloadWriteKeys = useCallback(() => {
+    if (!workspaceId) return;
+    listWriteKeys(workspaceId).then(setWriteKeys).catch(() => setWriteKeys([]));
+  }, [workspaceId]);
+
+  useEffect(() => { reloadWriteKeys(); }, [reloadWriteKeys]);
 
   const persist = useCallback((key: string, val: string, setter: (v: string) => void) => {
     setter(val);
@@ -220,7 +232,42 @@ function KeysSection() {
   }, []);
 
   return (
-    <SectionBlock id="keys" title="API Keys" description="Stored in your browser's local storage. Never sent to Raindrop servers.">
+    <SectionBlock id="keys" title="API Keys" description="Provider keys stay in browser storage. Workspace write keys are created server-side and only shown once.">
+      {workspaceId && (
+        <div className="rounded-lg p-3" style={{ border: `1px solid ${C.border}`, background: "rgba(255,255,255,0.03)" }}>
+          <div className="mb-2 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[12px] font-medium" style={{ color: C.fg3 }}>Workspace write keys</div>
+              <div className="mt-0.5 text-[10px]" style={{ color: C.fg0 }}>Use as `RAINDROP_WRITE_KEY` for SDK ingestion.</div>
+            </div>
+            <button
+              className="rounded px-2 py-1 text-[11px]"
+              style={{ color: C.fg2, border: `1px solid ${C.border}` }}
+              onClick={async () => {
+                const key = await createWriteKey(workspaceId, "SDK key");
+                setRawKey(key.raw_key ?? null);
+                reloadWriteKeys();
+              }}
+            >
+              create
+            </button>
+          </div>
+          {rawKey && (
+            <div className="mb-2 rounded bg-black/40 p-2 font-mono text-[10px]" style={{ color: C.green }}>
+              RAINDROP_WRITE_KEY={rawKey}
+            </div>
+          )}
+          <div className="space-y-1">
+            {writeKeys.map((key) => (
+              <div key={key.id} className="flex items-center justify-between gap-3 text-[11px]" style={{ color: C.fg1 }}>
+                <span>{key.label}</span>
+                <span className="font-mono">{key.key_prefix}...{key.key_suffix}</span>
+              </div>
+            ))}
+            {writeKeys.length === 0 && <div className="text-[11px]" style={{ color: C.fg0 }}>No write keys yet.</div>}
+          </div>
+        </div>
+      )}
       <SecretInput label="Anthropic" placeholder="sk-ant-..." description="Used for replay and Ask chat." value={apiKey} saved={!!apiKey} onChange={v => persist("rd_api_key", v, setApiKey)} getKeyUrl="https://console.anthropic.com/settings/keys" />
       <SecretInput label="OpenAI" placeholder="sk-..." description="Used for replay with GPT models." value={openaiKey} saved={!!openaiKey} onChange={v => persist("rd_openai_key", v, setOpenaiKey)} getKeyUrl="https://platform.openai.com/api-keys" />
       <SecretInput label="Raindrop" placeholder="rk_..." description="Write key for trace shipping." value={raindropKey} saved={!!raindropKey} onChange={v => persist("rd_raindrop_key", v, setRaindropKey)} getKeyUrl="https://app.raindrop.ai" />

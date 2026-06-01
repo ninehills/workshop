@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
-import { asc, eq } from "drizzle-orm";
-import { getDrizzleDb } from "./db";
+import { and, asc, eq } from "drizzle-orm";
+import { DEFAULT_WORKSPACE_ID, getDrizzleDb } from "./db";
 import { annotations } from "./db/schema";
 import type { AgentAnnotationSource } from "./agent-chat";
 
@@ -9,6 +9,7 @@ export type AnnotationSource = "user" | AgentAnnotationSource;
 
 export interface Annotation {
   id: string;
+  workspace_id?: string;
   run_id: string;
   span_id: string | null;
   kind: AnnotationKind;
@@ -18,6 +19,7 @@ export interface Annotation {
 }
 
 export interface CreateAnnotationInput {
+  workspace_id?: string;
   run_id: string;
   span_id?: string | null;
   kind: AnnotationKind;
@@ -49,6 +51,7 @@ export function createAnnotation(input: CreateAnnotationInput): Annotation {
 
   const row: Annotation = {
     id: randomUUID(),
+    workspace_id: input.workspace_id ?? DEFAULT_WORKSPACE_ID,
     run_id: input.run_id,
     span_id: input.span_id ?? null,
     kind: input.kind,
@@ -60,21 +63,21 @@ export function createAnnotation(input: CreateAnnotationInput): Annotation {
   return row;
 }
 
-export function deleteAnnotation(id: string): Annotation {
+export function deleteAnnotation(id: string, workspaceId = DEFAULT_WORKSPACE_ID): Annotation {
   const removed = getDrizzleDb()
     .delete(annotations)
-    .where(eq(annotations.id, id))
+    .where(and(eq(annotations.workspace_id, workspaceId), eq(annotations.id, id)))
     .returning()
     .get();
   if (!removed) throw new AnnotationNotFoundError(id);
   return removed;
 }
 
-export function getAnnotationsByRun(runId: string): Annotation[] {
+export function getAnnotationsByRun(runId: string, workspaceId = DEFAULT_WORKSPACE_ID): Annotation[] {
   return getDrizzleDb()
     .select()
     .from(annotations)
-    .where(eq(annotations.run_id, runId))
+    .where(and(eq(annotations.workspace_id, workspaceId), eq(annotations.run_id, runId)))
     .orderBy(asc(annotations.created_at), asc(annotations.id))
     .all();
 }

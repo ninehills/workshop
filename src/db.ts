@@ -5,6 +5,7 @@ import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import path from "path";
 import os from "os";
 import fs from "fs";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { detectSubAgents } from "./agents";
 import { normalizeStoredSpan } from "./spans/normalize";
@@ -14,6 +15,7 @@ import { embeddedMigrationFiles, embeddedMigrationJournal } from "./db/migration
 import { VERSION } from "./version";
 
 const WORKSHOP_DB_PATH_ENV_VAR = "RAINDROP_WORKSHOP_DB_PATH";
+export const DEFAULT_WORKSPACE_ID = "default";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -79,6 +81,7 @@ export function getDrizzleDb(): WorkshopDb {
   _drizzleDb = drizzle(_sqliteDb, { schema });
   try {
     migrate(_drizzleDb, { migrationsFolder: resolveMigrationsFolder() });
+    ensureDefaultWorkspace();
   } catch (err) {
     closeDb();
     throw new Error(
@@ -125,9 +128,183 @@ function rawQuery(query: string, executor?: DrizzleExecutor) {
   };
 }
 
+export interface WorkspaceRow {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+  is_default: number;
+}
+
+export function ensureDefaultWorkspace(): WorkspaceRow {
+  const now = Date.now();
+  getDrizzleDb().insert(schema.workspaces).values({
+    id: DEFAULT_WORKSPACE_ID,
+    name: "Default",
+    slug: "default",
+    description: "Migrated default workspace",
+    created_at: now,
+    updated_at: now,
+    archived_at: null,
+    is_default: 1,
+  }).onConflictDoNothing().run();
+  return getWorkspace(DEFAULT_WORKSPACE_ID)!;
+}
+
+export function getDefaultWorkspaceId(): string {
+  return ensureDefaultWorkspace().id;
+}
+
+export function listWorkspaces(): WorkspaceRow[] {
+  ensureDefaultWorkspace();
+  return getDrizzleDb()
+    .select()
+    .from(schema.workspaces)
+    .orderBy(asc(schema.workspaces.archived_at), asc(schema.workspaces.created_at))
+    .all() as WorkspaceRow[];
+}
+
+export function getWorkspace(id: string): WorkspaceRow | null {
+  return getDrizzleDb()
+    .select()
+    .from(schema.workspaces)
+    .where(eq(schema.workspaces.id, id))
+    .limit(1)
+    .get() as WorkspaceRow | undefined ?? null;
+}
+
+function slugifyWorkspaceName(name: string): string {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+}
+
+export function createWorkspace(input: { name: string; description?: string | null }): WorkspaceRow {
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  const base = slugifyWorkspaceName(input.name);
+  let slug = base;
+  for (let i = 2; getDrizzleDb().select({ id: schema.workspaces.id }).from(schema.workspaces).where(eq(schema.workspaces.slug, slug)).get(); i++) {
+    slug = `${base}-${i}`;
+  }
+  getDrizzleDb().insert(schema.workspaces).values({
+    id,
+    name: input.name.trim(),
+    slug,
+    description: input.description ?? null,
+    created_at: now,
+    updated_at: now,
+    archived_at: null,
+    is_default: 0,
+  }).run();
+  return getWorkspace(id)!;
+}
+
+export function updateWorkspace(id: string, patch: { name?: string; description?: string | null }): WorkspaceRow | null {
+  const current = getWorkspace(id);
+  if (!current || current.archived_at != null) return null;
+  const update: Partial<typeof schema.workspaces.$inferInsert> = { updated_at: Date.now() };
+  if (typeof patch.name === "string" && patch.name.trim()) update.name = patch.name.trim();
+  if (Object.prototype.hasOwnProperty.call(patch, "description")) update.description = patch.description ?? null;
+  getDrizzleDb().update(schema.workspaces).set(update).where(eq(schema.workspaces.id, id)).run();
+  return getWorkspace(id);
+}
+
+export function archiveWorkspace(id: string): boolean {
+  if (id === DEFAULT_WORKSPACE_ID) return false;
+  const current = getWorkspace(id);
+  if (!current || current.archived_at != null) return false;
+  getDrizzleDb().update(schema.workspaces).set({ archived_at: Date.now(), updated_at: Date.now() }).where(eq(schema.workspaces.id, id)).run();
+  return true;
+}
+
+function hashWriteKey(raw: string): string {
+  return crypto.createHash("sha256").update(raw).digest("hex");
+}
+
+export interface WorkspaceWriteKeyRow {
+  id: string;
+  workspace_id: string;
+  label: string;
+  key_prefix: string;
+  key_suffix: string;
+  created_at: number;
+  revoked_at: number | null;
+  last_used_at: number | null;
+}
+
+export function listWorkspaceWriteKeys(workspaceId: string): WorkspaceWriteKeyRow[] {
+  return getDrizzleDb()
+    .select({
+      id: schema.workspace_write_keys.id,
+      workspace_id: schema.workspace_write_keys.workspace_id,
+      label: schema.workspace_write_keys.label,
+      key_prefix: schema.workspace_write_keys.key_prefix,
+      key_suffix: schema.workspace_write_keys.key_suffix,
+      created_at: schema.workspace_write_keys.created_at,
+      revoked_at: schema.workspace_write_keys.revoked_at,
+      last_used_at: schema.workspace_write_keys.last_used_at,
+    })
+    .from(schema.workspace_write_keys)
+    .where(eq(schema.workspace_write_keys.workspace_id, workspaceId))
+    .orderBy(desc(schema.workspace_write_keys.created_at))
+    .all() as WorkspaceWriteKeyRow[];
+}
+
+export function createWorkspaceWriteKey(workspaceId: string, label: string): WorkspaceWriteKeyRow & { raw_key: string } {
+  const workspace = getWorkspace(workspaceId);
+  if (!workspace || workspace.archived_at != null) throw new Error("workspace not found");
+  const raw_key = `rdwk_${crypto.randomBytes(24).toString("base64url")}`;
+  const row = {
+    id: crypto.randomUUID(),
+    workspace_id: workspaceId,
+    label: label.trim() || "Default key",
+    key_hash: hashWriteKey(raw_key),
+    key_prefix: raw_key.slice(0, 10),
+    key_suffix: raw_key.slice(-4),
+    created_at: Date.now(),
+    revoked_at: null,
+    last_used_at: null,
+  };
+  getDrizzleDb().insert(schema.workspace_write_keys).values(row).run();
+  const { key_hash: _ignored, ...publicRow } = row;
+  return { ...publicRow, raw_key };
+}
+
+export function revokeWorkspaceWriteKey(workspaceId: string, keyId: string): boolean {
+  const existing = getDrizzleDb()
+    .select({ id: schema.workspace_write_keys.id })
+    .from(schema.workspace_write_keys)
+    .where(and(eq(schema.workspace_write_keys.workspace_id, workspaceId), eq(schema.workspace_write_keys.id, keyId)))
+    .limit(1)
+    .get();
+  if (!existing) return false;
+  getDrizzleDb().update(schema.workspace_write_keys).set({ revoked_at: Date.now() }).where(eq(schema.workspace_write_keys.id, keyId)).run();
+  return true;
+}
+
+export function resolveWorkspaceWriteKey(rawKey: string): { workspace_id: string; key_id: string } | null {
+  const hash = hashWriteKey(rawKey);
+  const row = getDrizzleDb()
+    .select({
+      id: schema.workspace_write_keys.id,
+      workspace_id: schema.workspace_write_keys.workspace_id,
+      revoked_at: schema.workspace_write_keys.revoked_at,
+    })
+    .from(schema.workspace_write_keys)
+    .where(eq(schema.workspace_write_keys.key_hash, hash))
+    .limit(1)
+    .get();
+  if (!row || row.revoked_at != null) return null;
+  getDrizzleDb().update(schema.workspace_write_keys).set({ last_used_at: Date.now() }).where(eq(schema.workspace_write_keys.id, row.id)).run();
+  return { workspace_id: row.workspace_id, key_id: row.id };
+}
+
 export interface QueryTracesOpts {
   limit?: number;
   maxBytes?: number;
+  workspaceId?: string;
 }
 
 export interface QueryTracesResult {
@@ -158,7 +335,7 @@ const BLOCKED_EXPENSIVE_QUERY_RE = new RegExp(
 // `messages` holds legacy Workshop chat history, not trace data. Block it so
 // query_traces can't be used as a side-channel to read the user's
 // conversations with Claude.
-const BLOCKED_TABLES_RE = /\bmessages\b/i;
+const BLOCKED_TABLES_RE = /\b(messages|workspaces|workspace_write_keys|sqlite_schema)\b|main\./i;
 
 function stripSqlComments(sql: string): string {
   return sql
@@ -199,9 +376,23 @@ export function queryTraces(sql: string, opts: QueryTracesOpts = {}): QueryTrace
   const safeSql = assertReadOnlyTraceQuery(sql);
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 100));
   const maxBytes = Math.max(1_000, Math.min(1_000_000, opts.maxBytes ?? 120_000));
+  const workspaceId = opts.workspaceId ?? DEFAULT_WORKSPACE_ID;
 
-  const wrappedSql = `SELECT * FROM (${safeSql}) LIMIT ${limit + 1}`;
-  const rawRows = rawQuery(wrappedSql).all<Record<string, unknown>>();
+  const wrappedSql = `
+    WITH
+      runs AS (SELECT * FROM main.runs WHERE workspace_id = ?),
+      runs_with_hints AS (SELECT * FROM main.runs_with_hints WHERE workspace_id = ?),
+      spans AS (
+        SELECT s.*
+        FROM main.spans s
+        JOIN main.runs r ON r.id = s.run_id
+        WHERE r.workspace_id = ?
+      ),
+      live_events AS (SELECT * FROM main.live_events WHERE workspace_id = ?),
+      annotations AS (SELECT * FROM main.annotations WHERE workspace_id = ?),
+      saved_events AS (SELECT * FROM main.saved_events WHERE workspace_id = ?)
+    SELECT * FROM (${safeSql}) LIMIT ${limit + 1}`;
+  const rawRows = rawQuery(wrappedSql).all<Record<string, unknown>>(workspaceId, workspaceId, workspaceId, workspaceId, workspaceId, workspaceId);
   let truncated = rawRows.length > limit;
   const rows = rawRows.slice(0, limit);
   const columns = rows[0] ? Object.keys(rows[0]) : [];
@@ -232,11 +423,12 @@ export function closeDb(): void {
   _dbPath = null;
 }
 
-export function upsertRun(run: { id: string; event_id?: string; name?: string; event_name?: string; user_id?: string; convo_id?: string; started_at: number; last_updated_at: number; metadata?: string }) {
+export function upsertRun(run: { id: string; event_id?: string; name?: string; event_name?: string; user_id?: string; convo_id?: string; started_at: number; last_updated_at: number; metadata?: string }, workspaceId = DEFAULT_WORKSPACE_ID) {
   getDrizzleDb()
     .insert(schema.runs)
     .values({
       id: run.id,
+      workspace_id: workspaceId,
       event_id: run.event_id ?? null,
       name: run.name ?? null,
       event_name: run.event_name ?? null,
@@ -262,27 +454,27 @@ export function upsertRun(run: { id: string; event_id?: string; name?: string; e
     .run();
 }
 
-export function findRunByEventId(eventId: string): { id: string } | null {
+export function findRunByEventId(eventId: string, workspaceId = DEFAULT_WORKSPACE_ID): { id: string } | null {
   return getDrizzleDb()
     .select({ id: schema.runs.id })
     .from(schema.runs)
-    .where(eq(schema.runs.event_id, eventId))
+    .where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.runs.event_id, eventId)))
     .orderBy(drizzleSql`CASE WHEN ${schema.runs.id} = ${eventId} THEN 1 ELSE 0 END`, desc(schema.runs.last_updated_at))
     .limit(1)
     .get() ?? null;
 }
 
-export function adoptRunByEventId(eventId: string, newRunId: string): boolean {
+export function adoptRunByEventId(eventId: string, newRunId: string, workspaceId = DEFAULT_WORKSPACE_ID): boolean {
   getDrizzleDb()
     .update(schema.runs)
     .set({ event_id: drizzleSql`COALESCE(${schema.runs.event_id}, ${eventId})` })
-    .where(eq(schema.runs.id, newRunId))
+    .where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.runs.id, newRunId)))
     .run();
 
   const existing = getDrizzleDb()
     .select({ id: schema.runs.id })
     .from(schema.runs)
-    .where(and(or(eq(schema.runs.event_id, eventId), eq(schema.runs.id, eventId)), ne(schema.runs.id, newRunId)))
+    .where(and(eq(schema.runs.workspace_id, workspaceId), or(eq(schema.runs.event_id, eventId), eq(schema.runs.id, eventId)), ne(schema.runs.id, newRunId)))
     .all();
   if (existing.length === 0) return false;
 
@@ -301,23 +493,25 @@ export function adoptRunByEventId(eventId: string, newRunId: string): boolean {
         FROM runs AS source
         WHERE runs.id = ?
           AND source.id = ?
-      `, tx).run(newRunId, row.id);
+          AND runs.workspace_id = ?
+          AND source.workspace_id = ?
+      `, tx).run(newRunId, row.id, workspaceId, workspaceId);
       tx.update(schema.spans).set({ run_id: newRunId }).where(eq(schema.spans.run_id, row.id)).run();
-      tx.update(schema.live_events).set({ trace_id: newRunId }).where(eq(schema.live_events.trace_id, row.id)).run();
+      tx.update(schema.live_events).set({ trace_id: newRunId }).where(and(eq(schema.live_events.workspace_id, workspaceId), eq(schema.live_events.trace_id, row.id))).run();
       tx.delete(schema.runs).where(eq(schema.runs.id, row.id)).run();
     }
   });
   return true;
 }
 
-export function updateRunMetadata(runId: string, metadata: string) {
-  getDrizzleDb().update(schema.runs).set({ metadata }).where(eq(schema.runs.id, runId)).run();
+export function updateRunMetadata(runId: string, metadata: string, workspaceId = DEFAULT_WORKSPACE_ID) {
+  getDrizzleDb().update(schema.runs).set({ metadata }).where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.runs.id, runId))).run();
 }
 
-export function findRecentRunByEventName(eventName: string, afterTimestamp: number, excludeId?: string): any {
+export function findRecentRunByEventName(eventName: string, afterTimestamp: number, excludeId?: string, workspaceId = DEFAULT_WORKSPACE_ID): any {
   const where = excludeId
-    ? and(eq(schema.runs.event_name, eventName), gte(schema.runs.started_at, afterTimestamp), ne(schema.runs.id, excludeId))
-    : and(eq(schema.runs.event_name, eventName), gte(schema.runs.started_at, afterTimestamp));
+    ? and(eq(schema.runs.workspace_id, workspaceId), eq(schema.runs.event_name, eventName), gte(schema.runs.started_at, afterTimestamp), ne(schema.runs.id, excludeId))
+    : and(eq(schema.runs.workspace_id, workspaceId), eq(schema.runs.event_name, eventName), gte(schema.runs.started_at, afterTimestamp));
   return getDrizzleDb()
     .select()
     .from(schema.runs)
@@ -327,20 +521,20 @@ export function findRecentRunByEventName(eventName: string, afterTimestamp: numb
     .get() ?? null;
 }
 
-export function countReplaysBySource(sourceRunId: string): number {
+export function countReplaysBySource(sourceRunId: string, workspaceId = DEFAULT_WORKSPACE_ID): number {
   const row = getDrizzleDb()
     .select({ count: count() })
     .from(schema.runs)
-    .where(like(schema.runs.metadata, `%"sourceRunId":"${sourceRunId}"%`))
+    .where(and(eq(schema.runs.workspace_id, workspaceId), like(schema.runs.metadata, `%"sourceRunId":"${sourceRunId}"%`)))
     .get();
   return row?.count ?? 0;
 }
 
-export function deleteRun(runId: string) {
+export function deleteRun(runId: string, workspaceId = DEFAULT_WORKSPACE_ID) {
   getDrizzleDb().transaction((tx) => {
     tx.delete(schema.spans).where(eq(schema.spans.run_id, runId)).run();
-    tx.delete(schema.live_events).where(eq(schema.live_events.trace_id, runId)).run();
-    tx.delete(schema.runs).where(eq(schema.runs.id, runId)).run();
+    tx.delete(schema.live_events).where(and(eq(schema.live_events.workspace_id, workspaceId), eq(schema.live_events.trace_id, runId))).run();
+    tx.delete(schema.runs).where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.runs.id, runId))).run();
   });
 }
 
@@ -405,10 +599,11 @@ export function upsertEventSpan(span: { id: string; run_id: string; name: string
     .run();
 }
 
-export function getRuns(limit = 200) {
+export function getRuns(limit = 200, workspaceId = DEFAULT_WORKSPACE_ID) {
   return getDrizzleDb()
     .select()
     .from(schema.runs_with_hints)
+    .where(eq(schema.runs_with_hints.workspace_id, workspaceId))
     .orderBy(desc(schema.runs_with_hints.last_updated_at))
     .limit(limit)
     .all();
@@ -438,7 +633,7 @@ function attachNormalized<T extends {
   return { ...span, normalized: normalizeStoredSpan(span).normalized };
 }
 
-export function getRunWithSpans(runId: string) {
+export function getRunWithSpans(runId: string, workspaceId = DEFAULT_WORKSPACE_ID) {
   // Use runs_with_hints so the detail endpoint surfaces the same `finished`
   // / `span_count` / `live_event_count` / `payload_total_chars` derivations
   // that the sidebar's `/api/runs` list relies on. Without this `run.finished`
@@ -448,7 +643,7 @@ export function getRunWithSpans(runId: string) {
   const run = getDrizzleDb()
     .select()
     .from(schema.runs_with_hints)
-    .where(eq(schema.runs_with_hints.id, runId))
+    .where(and(eq(schema.runs_with_hints.workspace_id, workspaceId), eq(schema.runs_with_hints.id, runId)))
     .limit(1)
     .get();
   const rows = getDrizzleDb()
@@ -467,26 +662,34 @@ export function getRunWithSpans(runId: string) {
   return { run: run ?? null, spans };
 }
 
-export function getSpanPayloadColumn(spanId: string, target: "input" | "output"): string | null {
+export function getSpanPayloadColumn(spanId: string, target: "input" | "output", workspaceId = DEFAULT_WORKSPACE_ID): string | null {
   const payloadColumn = target === "input" ? schema.spans.input_payload : schema.spans.output_payload;
   const row = getDrizzleDb()
     .select({ payload: payloadColumn, run_id: schema.spans.run_id })
     .from(schema.spans)
-    .where(eq(schema.spans.id, spanId))
+    .innerJoin(schema.runs, eq(schema.runs.id, schema.spans.run_id))
+    .where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.spans.id, spanId)))
     .limit(1)
     .get();
   if (!row) return null;
   return row.payload ?? "";
 }
 
-export function getSpanById(spanId: string) {
-  const row = getDrizzleDb()
+export function getSpanById(spanId: string, workspaceId?: string) {
+  const query = getDrizzleDb()
     .select()
     .from(schema.spans)
-    .where(eq(schema.spans.id, spanId))
+    .$dynamic();
+  const row = workspaceId
+    ? query.innerJoin(schema.runs, eq(schema.runs.id, schema.spans.run_id))
+      .where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.spans.id, spanId)))
+      .limit(1)
+      .get() as any
+    : query.where(eq(schema.spans.id, spanId))
     .limit(1)
     .get() as any;
-  return row ? attachNormalized(row) : null;
+  const span = row?.spans ?? row;
+  return span ? attachNormalized(span) : null;
 }
 
 // Row shape returned by getSpanMeta. Mirrors the spans table columns selected
@@ -513,7 +716,7 @@ export interface SpanMetaRow {
   output_chars: number;
 }
 
-export function getSpanMeta(spanId: string): SpanMetaRow | null {
+export function getSpanMeta(spanId: string, workspaceId = DEFAULT_WORKSPACE_ID): SpanMetaRow | null {
   return getDrizzleDb()
     .select({
       id: schema.spans.id,
@@ -536,31 +739,34 @@ export function getSpanMeta(spanId: string): SpanMetaRow | null {
       output_chars: drizzleSql<number>`LENGTH(COALESCE(${schema.spans.output_payload}, ''))`,
     })
     .from(schema.spans)
-    .where(eq(schema.spans.id, spanId))
+    .innerJoin(schema.runs, eq(schema.runs.id, schema.spans.run_id))
+    .where(and(eq(schema.runs.workspace_id, workspaceId), eq(schema.spans.id, spanId)))
     .limit(1)
     .get() ?? null;
 }
 
-export function getRunById(runId: string) {
+export function getRunById(runId: string, workspaceId = DEFAULT_WORKSPACE_ID) {
   return getDrizzleDb()
     .select()
     .from(schema.runs_with_hints)
-    .where(eq(schema.runs_with_hints.id, runId))
+    .where(and(eq(schema.runs_with_hints.workspace_id, workspaceId), eq(schema.runs_with_hints.id, runId)))
     .limit(1)
     .get() ?? null;
 }
 
-export function getMostRecentlyTouchedRun() {
+export function getMostRecentlyTouchedRun(workspaceId = DEFAULT_WORKSPACE_ID) {
   return getDrizzleDb()
     .select()
     .from(schema.runs_with_hints)
+    .where(eq(schema.runs_with_hints.workspace_id, workspaceId))
     .orderBy(desc(schema.runs_with_hints.last_updated_at))
     .limit(1)
     .get() ?? null;
 }
 
-export function upsertLiveEvent(event: { traceId: string; spanId?: string; type: string; content?: string; timestamp: number; metadata?: Record<string, any> }) {
+export function upsertLiveEvent(event: { traceId: string; spanId?: string; type: string; content?: string; timestamp: number; metadata?: Record<string, any> }, workspaceId = DEFAULT_WORKSPACE_ID) {
   getDrizzleDb().insert(schema.live_events).values({
+    workspace_id: workspaceId,
     trace_id: event.traceId,
     span_id: event.spanId ?? null,
     type: event.type,
@@ -570,11 +776,11 @@ export function upsertLiveEvent(event: { traceId: string; spanId?: string; type:
   }).run();
 }
 
-export function getLiveEvents(traceId: string) {
+export function getLiveEvents(traceId: string, workspaceId = DEFAULT_WORKSPACE_ID) {
   return getDrizzleDb()
     .select()
     .from(schema.live_events)
-    .where(eq(schema.live_events.trace_id, traceId))
+    .where(and(eq(schema.live_events.workspace_id, workspaceId), eq(schema.live_events.trace_id, traceId)))
     .orderBy(asc(schema.live_events.timestamp))
     .all();
 }
@@ -582,9 +788,10 @@ export function getLiveEvents(traceId: string) {
 export function tailLiveEvents(
   runId: string,
   opts: { after_id?: number; types?: string[]; limit?: number } = {},
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ) {
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
-  const filters = [eq(schema.live_events.trace_id, runId)];
+  const filters = [eq(schema.live_events.workspace_id, workspaceId), eq(schema.live_events.trace_id, runId)];
   if (typeof opts.after_id === "number") filters.push(drizzleSql`${schema.live_events.id} > ${opts.after_id}`);
   if (opts.types && opts.types.length) filters.push(inArray(schema.live_events.type, opts.types));
   const events = getDrizzleDb()
@@ -609,43 +816,44 @@ export function tailLiveEvents(
   return { events, next_after_id };
 }
 
-export function getRunsByConvoId(convoId: string) {
+export function getRunsByConvoId(convoId: string, workspaceId = DEFAULT_WORKSPACE_ID) {
   return getDrizzleDb()
     .select()
     .from(schema.runs_with_hints)
-    .where(eq(schema.runs_with_hints.convo_id, convoId))
+    .where(and(eq(schema.runs_with_hints.workspace_id, workspaceId), eq(schema.runs_with_hints.convo_id, convoId)))
     .orderBy(asc(schema.runs_with_hints.started_at))
     .all();
 }
 
-export function clearAll() {
+export function clearAll(workspaceId = DEFAULT_WORKSPACE_ID) {
   getDrizzleDb().transaction((tx) => {
-    tx.delete(schema.live_events).run();
-    tx.delete(schema.spans).run();
-    tx.delete(schema.runs).run();
+    const runIds = tx.select({ id: schema.runs.id }).from(schema.runs).where(eq(schema.runs.workspace_id, workspaceId)).all().map((r) => r.id);
+    tx.delete(schema.live_events).where(eq(schema.live_events.workspace_id, workspaceId)).run();
+    if (runIds.length) tx.delete(schema.spans).where(inArray(schema.spans.run_id, runIds)).run();
+    tx.delete(schema.runs).where(eq(schema.runs.workspace_id, workspaceId)).run();
   });
 }
 
-export function cacheSavedRun(id: string, data: string) {
+export function cacheSavedRun(id: string, data: string, workspaceId = DEFAULT_WORKSPACE_ID) {
   getDrizzleDb()
     .insert(schema.saved_run_cache)
-    .values({ id, data })
+    .values({ id, workspace_id: workspaceId, data })
     .onConflictDoUpdate({ target: schema.saved_run_cache.id, set: { data } })
     .run();
 }
 
-export function getCachedRun(id: string): string | null {
+export function getCachedRun(id: string, workspaceId = DEFAULT_WORKSPACE_ID): string | null {
   const row = getDrizzleDb()
     .select({ data: schema.saved_run_cache.data })
     .from(schema.saved_run_cache)
-    .where(eq(schema.saved_run_cache.id, id))
+    .where(and(eq(schema.saved_run_cache.workspace_id, workspaceId), eq(schema.saved_run_cache.id, id)))
     .limit(1)
     .get();
   return row?.data ?? null;
 }
 
-export function deleteCachedRun(id: string) {
-  getDrizzleDb().delete(schema.saved_run_cache).where(eq(schema.saved_run_cache.id, id)).run();
+export function deleteCachedRun(id: string, workspaceId = DEFAULT_WORKSPACE_ID) {
+  getDrizzleDb().delete(schema.saved_run_cache).where(and(eq(schema.saved_run_cache.workspace_id, workspaceId), eq(schema.saved_run_cache.id, id))).run();
 }
 
 export interface SavedEventRow {
@@ -702,28 +910,30 @@ function rowToSavedEvent(r: SavedEventDbRow): SavedEventRow {
   };
 }
 
-export function listSavedEvents(): SavedEventRow[] {
+export function listSavedEvents(workspaceId = DEFAULT_WORKSPACE_ID): SavedEventRow[] {
   const rows = getDrizzleDb()
     .select()
     .from(schema.saved_events)
+    .where(eq(schema.saved_events.workspace_id, workspaceId))
     .orderBy(desc(schema.saved_events.saved_at))
     .all() as SavedEventDbRow[];
   return rows.map(rowToSavedEvent);
 }
 
-export function getSavedEvent(id: string): SavedEventRow | null {
+export function getSavedEvent(id: string, workspaceId = DEFAULT_WORKSPACE_ID): SavedEventRow | null {
   const row = getDrizzleDb()
     .select()
     .from(schema.saved_events)
-    .where(eq(schema.saved_events.id, id))
+    .where(and(eq(schema.saved_events.workspace_id, workspaceId), eq(schema.saved_events.id, id)))
     .limit(1)
     .get() as SavedEventDbRow | undefined;
   return row ? rowToSavedEvent(row) : null;
 }
 
-export function upsertSavedEvent(event: SavedEventRow): void {
+export function upsertSavedEvent(event: SavedEventRow, workspaceId = DEFAULT_WORKSPACE_ID): void {
   getDrizzleDb().insert(schema.saved_events).values({
     id: event.id,
+    workspace_id: workspaceId,
     event_name: event.event_name,
     user_id: event.user_id ?? null,
     convo_id: event.convo_id ?? null,
@@ -755,18 +965,18 @@ export function upsertSavedEvent(event: SavedEventRow): void {
   }).run();
 }
 
-export function patchSavedEvent(id: string, patch: Partial<Omit<SavedEventRow, "id">>): SavedEventRow | null {
-  const current = getSavedEvent(id);
+export function patchSavedEvent(id: string, patch: Partial<Omit<SavedEventRow, "id">>, workspaceId = DEFAULT_WORKSPACE_ID): SavedEventRow | null {
+  const current = getSavedEvent(id, workspaceId);
   if (!current) return null;
   const next: SavedEventRow = { ...current, ...patch };
   // Allow folder to be explicitly set to null/undefined to "unfile"
   if (Object.prototype.hasOwnProperty.call(patch, "folder")) next.folder = patch.folder ?? null;
-  upsertSavedEvent(next);
+  upsertSavedEvent(next, workspaceId);
   return next;
 }
 
-export function deleteSavedEvent(id: string): void {
-  getDrizzleDb().delete(schema.saved_events).where(eq(schema.saved_events.id, id)).run();
+export function deleteSavedEvent(id: string, workspaceId = DEFAULT_WORKSPACE_ID): void {
+  getDrizzleDb().delete(schema.saved_events).where(and(eq(schema.saved_events.workspace_id, workspaceId), eq(schema.saved_events.id, id))).run();
 }
 
 export interface SavedFolderRow {
@@ -786,43 +996,44 @@ const FOLDER_PALETTE = [
   "#67e8f9", // cyan
 ] as const;
 
-export function listSavedFolders(): SavedFolderRow[] {
+export function listSavedFolders(workspaceId = DEFAULT_WORKSPACE_ID): SavedFolderRow[] {
   return getDrizzleDb()
     .select({ name: schema.saved_folders.name, color: schema.saved_folders.color, created_at: schema.saved_folders.created_at })
     .from(schema.saved_folders)
+    .where(eq(schema.saved_folders.workspace_id, workspaceId))
     .orderBy(asc(schema.saved_folders.created_at))
     .all();
 }
 
-function getSavedFolder(name: string): SavedFolderRow | null {
+function getSavedFolder(name: string, workspaceId = DEFAULT_WORKSPACE_ID): SavedFolderRow | null {
   return getDrizzleDb()
     .select({ name: schema.saved_folders.name, color: schema.saved_folders.color, created_at: schema.saved_folders.created_at })
     .from(schema.saved_folders)
-    .where(eq(schema.saved_folders.name, name))
+    .where(and(eq(schema.saved_folders.workspace_id, workspaceId), eq(schema.saved_folders.name, name)))
     .limit(1)
     .get() ?? null;
 }
 
-export function ensureSavedFolder(name: string, providedColor?: string): SavedFolderRow {
-  const existing = getSavedFolder(name);
+export function ensureSavedFolder(name: string, providedColor?: string, workspaceId = DEFAULT_WORKSPACE_ID): SavedFolderRow {
+  const existing = getSavedFolder(name, workspaceId);
   if (existing) {
     if (providedColor && providedColor !== existing.color) {
-      getDrizzleDb().update(schema.saved_folders).set({ color: providedColor }).where(eq(schema.saved_folders.name, name)).run();
+      getDrizzleDb().update(schema.saved_folders).set({ color: providedColor }).where(and(eq(schema.saved_folders.workspace_id, workspaceId), eq(schema.saved_folders.name, name))).run();
       return { ...existing, color: providedColor };
     }
     return existing;
   }
-  const used = new Set(listSavedFolders().map(f => f.color));
+  const used = new Set(listSavedFolders(workspaceId).map(f => f.color));
   const color = providedColor ?? FOLDER_PALETTE.find(c => !used.has(c)) ?? FOLDER_PALETTE[used.size % FOLDER_PALETTE.length];
   const created_at = Date.now();
-  getDrizzleDb().insert(schema.saved_folders).values({ name, color, created_at }).run();
+  getDrizzleDb().insert(schema.saved_folders).values({ name, workspace_id: workspaceId, color, created_at }).run();
   return { name, color, created_at };
 }
 
-export function deleteSavedFolder(name: string): void {
+export function deleteSavedFolder(name: string, workspaceId = DEFAULT_WORKSPACE_ID): void {
   getDrizzleDb().transaction((tx) => {
-    tx.update(schema.saved_events).set({ folder: null }).where(eq(schema.saved_events.folder, name)).run();
-    tx.delete(schema.saved_folders).where(eq(schema.saved_folders.name, name)).run();
+    tx.update(schema.saved_events).set({ folder: null }).where(and(eq(schema.saved_events.workspace_id, workspaceId), eq(schema.saved_events.folder, name))).run();
+    tx.delete(schema.saved_folders).where(and(eq(schema.saved_folders.workspace_id, workspaceId), eq(schema.saved_folders.name, name))).run();
   });
 }
 
@@ -903,7 +1114,7 @@ function emptyOutline(): RunOutline {
   };
 }
 
-export function getRunOutline(runId: string, payloadPreviewChars = 80): RunOutline {
+export function getRunOutline(runId: string, payloadPreviewChars = 80, workspaceId = DEFAULT_WORKSPACE_ID): RunOutline {
   const cap = Math.max(0, Math.min(400, payloadPreviewChars | 0));
 
   const run = rawQuery(`
@@ -930,8 +1141,8 @@ export function getRunOutline(runId: string, payloadPreviewChars = 80): RunOutli
                 ELSE 'UNSET'
               END
        FROM spans s WHERE s.run_id = r.id AND s.parent_span_id IS NULL) AS status
-    FROM runs r WHERE r.id = ?
-  `).get(runId);
+    FROM runs r WHERE r.id = ? AND r.workspace_id = ?
+  `).get(runId, workspaceId);
 
   // Short-circuit when the run doesn't exist; the endpoint will 404 on `out.run`,
   // but skipping the four follow-up queries keeps direct helper calls cheap too.
@@ -1038,7 +1249,7 @@ export function getRunOutline(runId: string, payloadPreviewChars = 80): RunOutli
   const eventTypes = getDrizzleDb()
     .select({ type: schema.live_events.type, cnt: count() })
     .from(schema.live_events)
-    .where(eq(schema.live_events.trace_id, runId))
+    .where(and(eq(schema.live_events.workspace_id, workspaceId), eq(schema.live_events.trace_id, runId)))
     .groupBy(schema.live_events.type)
     .all();
   const eventBounds = getDrizzleDb()
@@ -1048,7 +1259,7 @@ export function getRunOutline(runId: string, payloadPreviewChars = 80): RunOutli
       last_ts: drizzleSql<number | null>`MAX(${schema.live_events.timestamp})`,
     })
     .from(schema.live_events)
-    .where(eq(schema.live_events.trace_id, runId))
+    .where(and(eq(schema.live_events.workspace_id, workspaceId), eq(schema.live_events.trace_id, runId)))
     .get() as { cnt: number; first_ts: number | null; last_ts: number | null };
 
   const types = { text_delta: 0, reasoning_delta: 0, tool_start: 0, tool_result: 0 };
@@ -1390,16 +1601,12 @@ function spanRowToContextSkeleton(s: any) {
 export function getSpanContext(
   spanId: string,
   opts: { before?: number; after?: number; includeParent?: boolean } = {},
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ) {
   const before = Math.max(0, opts.before ?? 2);
   const after = Math.max(0, opts.after ?? 2);
   const includeParent = opts.includeParent ?? true;
-  const target = getDrizzleDb()
-    .select()
-    .from(schema.spans)
-    .where(eq(schema.spans.id, spanId))
-    .limit(1)
-    .get() as any;
+  const target = getSpanById(spanId, workspaceId) as any;
   if (!target) return null;
 
   // Single query handles both root and non-root targets: when parent_span_id is
@@ -1425,7 +1632,7 @@ export function getSpanContext(
     const p = getDrizzleDb()
       .select()
       .from(schema.spans)
-      .where(eq(schema.spans.id, target.parent_span_id))
+      .where(and(eq(schema.spans.run_id, target.run_id), eq(schema.spans.id, target.parent_span_id)))
       .limit(1)
       .get() as any;
     if (p) parent = spanRowToContextSkeleton(p);

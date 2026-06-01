@@ -36,12 +36,20 @@ function LegacyHashRedirect() {
 
 function AppLayout() {
   const [showDisconnectedNotice, setShowDisconnectedNotice] = useState(false);
+  const [agentReplayEnabled, setAgentReplayEnabled] = useState(true);
   const runMatch = useMatch({ path: "/runs/:runId", end: false });
   const activeRunId = runMatch?.params.runId
     ? decodeURIComponent(runMatch.params.runId)
     : null;
   const workshopConnected = useWorkshopConnected();
   useAgentUiCommands();
+
+  useEffect(() => {
+    fetch("/api/status")
+      .then((res) => res.json())
+      .then((body) => setAgentReplayEnabled(body?.agent_replay_enabled !== false))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (workshopConnected) {
@@ -71,7 +79,7 @@ function AppLayout() {
             <div className="flex-1 min-w-0 overflow-auto">
               <Outlet />
             </div>
-            <MessagePane activeRunId={activeRunId} />
+            {agentReplayEnabled && <MessagePane activeRunId={activeRunId} />}
           </div>
           {showDisconnectedNotice && (
             <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/35 px-6">
