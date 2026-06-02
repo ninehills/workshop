@@ -4,7 +4,8 @@ import os from "os";
 import path from "path";
 import type { Server } from "http";
 import { createServer } from "../src/server";
-import { closeDb } from "../src/db";
+import { closeDb, insertSpan, upsertLiveEvent, upsertRun, upsertSavedEvent } from "../src/db";
+import { createAnnotation } from "../src/annotations";
 
 let tmpDir = "";
 
@@ -180,6 +181,99 @@ describe("workspace isolation, write keys, and password auth", () => {
         headers: { "Content-Type": "application/json", "x-raindrop-write-key": secretB },
         body: JSON.stringify({ traceId: "trace-b-2", type: "message", content: "revoked", timestamp: 400 }),
       }), 401);
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  test("query traces cannot bypass workspace isolation by spoofing workspace_id", async () => {
+    writeConfig();
+    const { client, server } = await startApp();
+    try {
+      expectStatus(await client.post("/api/auth/login", { password: "secret-password" }), 200);
+
+      const initial = expectStatus(await client.get("/api/workspaces"), 200);
+      const workspaceAId = initial.body.active_workspace_id;
+      const created = expectStatus(await client.post("/api/workspaces", { name: "Project B" }), 201);
+      const workspaceBId = created.body.workspace.id;
+
+      upsertRun({ id: "run-a", workspace_id: workspaceAId, event_name: "A", started_at: 100, last_updated_at: 110 });
+      upsertRun({ id: "run-b", workspace_id: workspaceBId, event_name: "B", started_at: 200, last_updated_at: 210 });
+      insertSpan({ id: "span-a", run_id: "run-a", name: "span A", start_time_ms: 100, end_time_ms: 110, duration_ms: 10 });
+      insertSpan({ id: "span-b", run_id: "run-b", name: "span B", start_time_ms: 200, end_time_ms: 210, duration_ms: 10 });
+      upsertLiveEvent({ traceId: "run-a", workspaceId: workspaceAId, type: "message", content: "A", timestamp: 100 });
+      upsertLiveEvent({ traceId: "run-b", workspaceId: workspaceBId, type: "message", content: "B", timestamp: 200 });
+      upsertSavedEvent({
+        id: "saved-a",
+        event_name: "saved A",
+        user_id: null,
+        convo_id: null,
+        timestamp: "100",
+        user_input: null,
+        assistant_output: null,
+        signals: null,
+        properties: null,
+        saved_at: 100,
+        summary: null,
+        source: "local",
+        folder: null,
+      }, workspaceAId);
+      upsertSavedEvent({
+        id: "saved-b",
+        event_name: "saved B",
+        user_id: null,
+        convo_id: null,
+        timestamp: "200",
+        user_input: null,
+        assistant_output: null,
+        signals: null,
+        properties: null,
+        saved_at: 200,
+        summary: null,
+        source: "local",
+        folder: null,
+      }, workspaceBId);
+      const annotationA = createAnnotation({ workspace_id: workspaceAId, run_id: "run-a", kind: "note", note: "A", source: "user" });
+      const annotationB = createAnnotation({ workspace_id: workspaceBId, run_id: "run-b", kind: "note", note: "B", source: "user" });
+
+      expectStatus(await client.post("/api/workspaces/active", { workspace_id: workspaceBId }), 200);
+
+      const normalRuns = expectStatus(await client.post("/api/traces/query", {
+        sql: "select id, workspace_id from runs order by id",
+        limit: 10,
+      }), 200);
+      expect(normalRuns.body.rows).toEqual([{ id: "run-b", workspace_id: workspaceBId }]);
+
+      const spoofedRuns = expectStatus(await client.post("/api/traces/query", {
+        sql: `select id, '${workspaceBId}' as workspace_id from runs order by id`,
+        limit: 10,
+      }), 200);
+      expect(spoofedRuns.body.rows.map((row: { id: string }) => row.id)).toEqual(["run-b"]);
+
+      const spoofedSpans = expectStatus(await client.post("/api/traces/query", {
+        sql: `select id, '${workspaceBId}' as workspace_id from spans order by id`,
+        limit: 10,
+      }), 200);
+      expect(spoofedSpans.body.rows.map((row: { id: string }) => row.id)).toEqual(["span-b"]);
+
+      const spoofedLiveEvents = expectStatus(await client.post("/api/traces/query", {
+        sql: `select trace_id, '${workspaceBId}' as workspace_id from live_events order by trace_id`,
+        limit: 10,
+      }), 200);
+      expect(spoofedLiveEvents.body.rows.map((row: { trace_id: string }) => row.trace_id)).toEqual(["run-b"]);
+
+      const spoofedSaved = expectStatus(await client.post("/api/traces/query", {
+        sql: `select id, '${workspaceBId}' as workspace_id from saved_events order by id`,
+        limit: 10,
+      }), 200);
+      expect(spoofedSaved.body.rows.map((row: { id: string }) => row.id)).toEqual(["saved-b"]);
+
+      const spoofedAnnotations = expectStatus(await client.post("/api/traces/query", {
+        sql: `select id, '${workspaceBId}' as workspace_id from annotations order by id`,
+        limit: 10,
+      }), 200);
+      expect(spoofedAnnotations.body.rows.map((row: { id: string }) => row.id)).toEqual([annotationB.id]);
+      expect(spoofedAnnotations.body.rows.map((row: { id: string }) => row.id)).not.toContain(annotationA.id);
     } finally {
       await closeServer(server);
     }

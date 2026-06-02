@@ -160,6 +160,21 @@ const BLOCKED_EXPENSIVE_QUERY_RE = new RegExp(
 // query_traces can't be used as a side-channel to read the user's
 // conversations with Claude.
 const BLOCKED_TABLES_RE = /\bmessages\b/i;
+const TRACE_QUERY_TABLE_NAMES = [
+  "runs",
+  "spans",
+  "live_events",
+  "saved_run_cache",
+  "saved_events",
+  "saved_folders",
+  "annotations",
+  "runs_with_hints",
+] as const;
+const TRACE_QUERY_TABLE_PATTERN = TRACE_QUERY_TABLE_NAMES.join("|");
+const SCHEMA_QUALIFIED_TRACE_TABLE_RE = new RegExp(
+  `(?:\\bmain\\b|\\btemp\\b|["'\`]main["'\`]|["'\`]temp["'\`]|\\[main\\]|\\[temp\\])\\s*\\.\\s*(?:\\b(${TRACE_QUERY_TABLE_PATTERN})\\b|["'\`](${TRACE_QUERY_TABLE_PATTERN})["'\`]|\\[(${TRACE_QUERY_TABLE_PATTERN})\\])`,
+  "i",
+);
 
 function stripSqlComments(sql: string): string {
   return sql
@@ -192,7 +207,67 @@ function assertReadOnlyTraceQuery(sql: string): string {
   if (BLOCKED_TABLES_RE.test(withoutTrailingSemicolon)) {
     throw new Error("query_traces cannot read the messages table (Workshop chat history is not trace data)");
   }
+  if (SCHEMA_QUALIFIED_TRACE_TABLE_RE.test(withoutTrailingSemicolon)) {
+    throw new Error("query_traces does not allow schema-qualified trace table names");
+  }
   return withoutTrailingSemicolon;
+}
+
+function escapeSqlLiteral(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+function createScopedTraceViews(workspaceId: string): () => void {
+  const db = getDrizzleDb().$client;
+  const workspaceLiteral = escapeSqlLiteral(workspaceId);
+  const dropViews = () => {
+    for (const name of [...TRACE_QUERY_TABLE_NAMES].reverse()) {
+      db.exec(`DROP VIEW IF EXISTS temp.${name}`);
+    }
+  };
+
+  dropViews();
+  db.exec(`
+    CREATE TEMP VIEW runs AS
+      SELECT * FROM main.runs WHERE workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW spans AS
+      SELECT s.*
+      FROM main.spans s
+      JOIN main.runs r ON r.id = s.run_id
+      WHERE r.workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW live_events AS
+      SELECT * FROM main.live_events WHERE workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW saved_run_cache AS
+      SELECT * FROM main.saved_run_cache WHERE workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW saved_events AS
+      SELECT * FROM main.saved_events WHERE workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW saved_folders AS
+      SELECT * FROM main.saved_folders WHERE workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW annotations AS
+      SELECT * FROM main.annotations WHERE workspace_id = '${workspaceLiteral}';
+
+    CREATE TEMP VIEW runs_with_hints AS
+      SELECT
+        r.*,
+        (SELECT s.model FROM spans s WHERE s.run_id = r.id AND s.model IS NOT NULL LIMIT 1) AS model,
+        (SELECT CASE WHEN COUNT(*) > 0
+                      AND COUNT(*) = COUNT(CASE WHEN s.status IN ('OK','ERROR') THEN 1 END)
+                     THEN 1 ELSE 0 END
+         FROM spans s WHERE s.run_id = r.id AND s.parent_span_id IS NULL) AS finished,
+        (SELECT COUNT(*) FROM spans s WHERE s.run_id = r.id) AS span_count,
+        (SELECT COUNT(*) FROM live_events e WHERE e.trace_id = r.id) AS live_event_count,
+        (SELECT COALESCE(SUM(LENGTH(COALESCE(s.input_payload, '')) + LENGTH(COALESCE(s.output_payload, ''))), 0)
+         FROM spans s WHERE s.run_id = r.id) AS payload_total_chars
+      FROM runs r;
+  `);
+
+  return dropViews;
 }
 
 export function queryTraces(sql: string, opts: QueryTracesOpts = {}): QueryTracesResult {
@@ -201,9 +276,14 @@ export function queryTraces(sql: string, opts: QueryTracesOpts = {}): QueryTrace
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 100));
   const maxBytes = Math.max(1_000, Math.min(1_000_000, opts.maxBytes ?? 120_000));
 
-  const workspaceFilter = opts.workspaceId ? ` WHERE workspace_id = '${opts.workspaceId.replace(/'/g, "''")}'` : "";
-  const wrappedSql = `SELECT * FROM (${safeSql})${workspaceFilter} LIMIT ${limit + 1}`;
-  const rawRows = rawQuery(wrappedSql).all<Record<string, unknown>>();
+  const cleanupScopedViews = opts.workspaceId ? createScopedTraceViews(opts.workspaceId) : null;
+  let rawRows: Record<string, unknown>[];
+  try {
+    const wrappedSql = `SELECT * FROM (${safeSql}) LIMIT ${limit + 1}`;
+    rawRows = rawQuery(wrappedSql).all<Record<string, unknown>>();
+  } finally {
+    cleanupScopedViews?.();
+  }
   let truncated = rawRows.length > limit;
   const rows = rawRows.slice(0, limit);
   const columns = rows[0] ? Object.keys(rows[0]) : [];

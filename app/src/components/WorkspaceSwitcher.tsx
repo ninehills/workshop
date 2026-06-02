@@ -41,6 +41,7 @@ export function WorkspaceSwitcher({ expanded }: { expanded: boolean }) {
         workspace
       </div>
       <select
+        aria-label="Current workspace"
         value={active?.id ?? ""}
         onChange={async (event) => {
           await actions.activate.mutateAsync(event.target.value);
@@ -60,12 +61,14 @@ export function WorkspaceSwitcher({ expanded }: { expanded: boolean }) {
           value={name}
           onChange={(event) => setName(event.target.value)}
           placeholder="new workspace"
+          aria-label="New workspace name"
           className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] outline-none"
           style={{ color: C.fg3 }}
         />
         <button
           className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-white/5 hover:bg-white/10"
           title="Create workspace"
+          aria-label="Create workspace"
           disabled={!name.trim() || actions.create.isPending || actions.activate.isPending}
         >
           <Plus className="h-3.5 w-3.5" style={{ color: C.fg2 }} />
@@ -74,6 +77,7 @@ export function WorkspaceSwitcher({ expanded }: { expanded: boolean }) {
           type="button"
           className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-white/5 hover:bg-white/10"
           title="Workspace keys"
+          aria-label="Workspace keys"
           onClick={() => navigate("/settings")}
         >
           <Settings className="h-3.5 w-3.5" style={{ color: C.fg2 }} />

@@ -60,7 +60,7 @@ function AppLayout() {
   }, [activeRunId]);
 
   return (
-    <SidebarProvider defaultOpen={false}>
+    <SidebarProvider defaultOpen={true}>
       <LegacyHashRedirect />
       <NavSidebar />
       <SidebarInset>
