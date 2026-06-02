@@ -111,14 +111,15 @@ function expectStatus(response: { res: Response }, status: number) {
 }
 
 describe("workspace isolation, write keys, and password auth", () => {
-  test("protected APIs do not expose data when PASSWORD is missing", async () => {
+  test("workshop is accessible without password auth when PASSWORD is missing", async () => {
     const { client, server } = await startApp();
     try {
       const session = expectStatus(await client.get("/api/auth/session"), 200);
-      expect(session.body).toEqual({ authenticated: false, password_configured: false });
+      expect(session.body).toEqual({ authenticated: true, password_configured: false });
 
-      const workspaces = expectStatus(await client.get("/api/workspaces"), 503);
-      expect(workspaces.body.error).toContain("PASSWORD");
+      const workspaces = expectStatus(await client.get("/api/workspaces"), 200);
+      expect(workspaces.body.workspaces).toHaveLength(1);
+      expect(workspaces.body.active_workspace_id).toBe(workspaces.body.workspaces[0].id);
     } finally {
       await closeServer(server);
     }

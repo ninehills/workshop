@@ -22,22 +22,8 @@ export function PasswordGate({ children }: { children: ReactNode }) {
     return <div className="h-screen bg-[#050709]" />;
   }
 
-  if (session.data?.authenticated) {
+  if (session.data?.authenticated || (session.data && !session.data.password_configured)) {
     return <>{children}</>;
-  }
-
-  if (session.data && !session.data.password_configured) {
-    return (
-      <div className="flex h-screen items-center justify-center bg-[#050709] px-6 text-[#c8d5dc]">
-        <div className="w-full max-w-sm">
-          <Lock className="mb-5 h-5 w-5 text-white/45" />
-          <div className="text-[15px] text-white/85">PASSWORD is not configured.</div>
-          <div className="mt-2 text-[12px] leading-relaxed text-white/45">
-            Add it to the Workshop config file and restart the service.
-          </div>
-        </div>
-      </div>
-    );
   }
 
   const submit = (event: FormEvent) => {

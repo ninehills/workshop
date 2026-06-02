@@ -417,8 +417,7 @@ export async function createServer(port: number) {
       done(
         isLoopbackRemoteAddress(info.req.socket.remoteAddress) &&
           isAllowedLocalAccess(info.req.headers.host, info.origin || info.req.headers.origin) &&
-          config.configured &&
-          isCookieHeaderAuthenticated(info.req.headers.cookie),
+          (!config.configured || isCookieHeaderAuthenticated(info.req.headers.cookie)),
         403,
         "Forbidden",
       );
@@ -600,7 +599,7 @@ export async function createServer(port: number) {
 
   app.get("/api/auth/session", (req, res) => {
     const config = loadWorkshopConfig();
-    res.json({ authenticated: config.configured && isRequestAuthenticated(req), password_configured: config.configured });
+    res.json({ authenticated: !config.configured || isRequestAuthenticated(req), password_configured: config.configured });
   });
 
   app.post("/api/auth/login", (req, res) => {
@@ -629,10 +628,7 @@ export async function createServer(port: number) {
     if (req.path === "/api/auth/session" || req.path === "/api/auth/login" || req.path === "/api/auth/logout") return next();
     if (!req.path.startsWith("/api/")) return next();
     const config = loadWorkshopConfig();
-    if (!config.configured) {
-      res.status(503).json({ error: config.error });
-      return;
-    }
+    if (!config.configured) return next();
     if (!isRequestAuthenticated(req)) {
       res.status(401).json({ error: "Authentication required" });
       return;
