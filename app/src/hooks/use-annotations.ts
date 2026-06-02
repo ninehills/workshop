@@ -10,6 +10,7 @@ import {
   type AnnotationSource,
 } from "../api/annotations";
 import { useWorkshopEvent } from "./use-workshop-ws";
+import { useActiveWorkspaceId } from "./use-workspaces";
 
 export type { Annotation, AnnotationKind, AnnotationSource };
 
@@ -20,20 +21,22 @@ export type { Annotation, AnnotationKind, AnnotationSource };
  * exactly once per annotation.
  */
 export function useAnnotations(runId: string | null | undefined) {
+  const workspaceId = useActiveWorkspaceId();
   const [freshIds, setFreshIds] = useState<Set<string>>(() => new Set());
   const hydrated = useRef(false);
   const queryClient = useQueryClient();
-  const queryKey = ["annotations", runId] as const;
+  const queryKey = ["annotations", workspaceId, runId] as const;
   const annotationsQuery = useQuery({
     queryKey,
     queryFn: () => listAnnotations(runId!),
-    enabled: !!runId,
+    enabled: !!workspaceId && !!runId,
     initialData: [] as Annotation[],
   });
   if (annotationsQuery.isSuccess) hydrated.current = true;
 
   // Live updates
   useWorkshopEvent("annotation", (data: AnnotationBroadcast) => {
+    if ((data as AnnotationBroadcast & { workspace_id?: string }).workspace_id && (data as AnnotationBroadcast & { workspace_id?: string }).workspace_id !== workspaceId) return;
     if (!data || data.run_id !== runId) return;
     if (data.op === "insert") {
       queryClient.setQueryData<Annotation[]>(queryKey, (prev = []) =>

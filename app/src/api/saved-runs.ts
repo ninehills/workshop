@@ -228,6 +228,11 @@ export async function ensureSavedRunsLoaded(): Promise<void> {
   return loadPromise;
 }
 
+export async function refreshSavedRunsFromServer(): Promise<void> {
+  await loadFromServer();
+  emitSavedRunsChanged();
+}
+
 export function useSavedRuns() {
   useSyncExternalStore(subscribeSavedRuns, getSnapshot, getServerSnapshot);
   return {

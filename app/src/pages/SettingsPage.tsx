@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Plus, Trash2, Cpu, Key, FlaskConical } from "lucide-react";
+import { Copy, Plus, Trash2, Cpu, Key, FlaskConical } from "lucide-react";
 import { C } from "../utils/colors";
 import { LocalAgentSetupCTA } from "../components/LocalAgentSetupCTA";
 import { SecretInput } from "../components/SecretInput";
 import { useWorkshopEvent } from "../hooks/use-workshop-ws";
+import { useActiveWorkspaceId, useWorkspaceWriteKeyActions, useWorkspaceWriteKeys, useWorkspaces } from "../hooks/use-workspaces";
 
 type Tab = "agents" | "keys" | "debug";
 
@@ -220,11 +221,109 @@ function KeysSection() {
   }, []);
 
   return (
-    <SectionBlock id="keys" title="API Keys" description="Stored in your browser's local storage. Never sent to Raindrop servers.">
-      <SecretInput label="Anthropic" placeholder="sk-ant-..." description="Used for replay and Ask chat." value={apiKey} saved={!!apiKey} onChange={v => persist("rd_api_key", v, setApiKey)} getKeyUrl="https://console.anthropic.com/settings/keys" />
-      <SecretInput label="OpenAI" placeholder="sk-..." description="Used for replay with GPT models." value={openaiKey} saved={!!openaiKey} onChange={v => persist("rd_openai_key", v, setOpenaiKey)} getKeyUrl="https://platform.openai.com/api-keys" />
-      <SecretInput label="Raindrop" placeholder="rk_..." description="Write key for trace shipping." value={raindropKey} saved={!!raindropKey} onChange={v => persist("rd_raindrop_key", v, setRaindropKey)} getKeyUrl="https://app.raindrop.ai" />
-      <SecretInput label="Query API" placeholder="your-query-api-key" description="Key for searching events in the Search tab." value={queryKey} saved={!!queryKey} onChange={v => persist("rd_query_key", v, setQueryKey)} getKeyUrl="https://auth.raindrop.ai/org/api_keys" />
+    <>
+      <WorkspaceWriteKeysSection />
+      <div className="mt-8">
+        <SectionBlock id="keys" title="API Keys" description="Stored in your browser's local storage. Never sent to Raindrop servers.">
+          <SecretInput label="Anthropic" placeholder="sk-ant-..." description="Used for replay and Ask chat." value={apiKey} saved={!!apiKey} onChange={v => persist("rd_api_key", v, setApiKey)} getKeyUrl="https://console.anthropic.com/settings/keys" />
+          <SecretInput label="OpenAI" placeholder="sk-..." description="Used for replay with GPT models." value={openaiKey} saved={!!openaiKey} onChange={v => persist("rd_openai_key", v, setOpenaiKey)} getKeyUrl="https://platform.openai.com/api-keys" />
+          <SecretInput label="Raindrop" placeholder="rk_..." description="Write key for trace shipping." value={raindropKey} saved={!!raindropKey} onChange={v => persist("rd_raindrop_key", v, setRaindropKey)} getKeyUrl="https://app.raindrop.ai" />
+          <SecretInput label="Query API" placeholder="your-query-api-key" description="Key for searching events in the Search tab." value={queryKey} saved={!!queryKey} onChange={v => persist("rd_query_key", v, setQueryKey)} getKeyUrl="https://auth.raindrop.ai/org/api_keys" />
+        </SectionBlock>
+      </div>
+    </>
+  );
+}
+
+function WorkspaceWriteKeysSection() {
+  const workspaceId = useActiveWorkspaceId();
+  const workspaces = useWorkspaces();
+  const keys = useWorkspaceWriteKeys(workspaceId);
+  const actions = useWorkspaceWriteKeyActions(workspaceId);
+  const [label, setLabel] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const activeName = workspaces.data?.workspaces.find((workspace) => workspace.id === workspaceId)?.name ?? "Default";
+
+  const createKey = async () => {
+    const value = label.trim();
+    if (!value || !workspaceId) return;
+    const result = await actions.create.mutateAsync(value);
+    setSecret(result.secret);
+    setLabel("");
+  };
+
+  return (
+    <SectionBlock
+      id="keys"
+      title="Workspace Write Keys"
+      description={`Current workspace: ${activeName}`}
+    >
+      {secret && (
+        <div className="rounded-md border border-emerald-400/15 bg-emerald-400/5 p-3">
+          <div className="mb-2 text-[11px]" style={{ color: C.green }}>RAINDROP_WRITE_KEY</div>
+          <div className="flex gap-1.5">
+            <code className="min-w-0 flex-1 truncate rounded bg-black/30 px-2 py-1.5 text-[11px]" style={{ color: C.fg3 }}>{secret}</code>
+            <button
+              className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-white/5 hover:bg-white/10"
+              onClick={() => navigator.clipboard?.writeText(secret).catch(() => {})}
+              title="Copy"
+            >
+              <Copy className="h-3.5 w-3.5" style={{ color: C.fg2 }} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex gap-1.5">
+        <input
+          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-[12px] outline-none transition-colors focus:ring-1 focus:ring-white/20"
+          style={{ background: "rgba(255,255,255,0.05)", color: C.fg3, border: `1px solid ${C.border}` }}
+          placeholder="key label"
+          value={label}
+          onChange={event => setLabel(event.target.value)}
+          onKeyDown={event => event.key === "Enter" && createKey()}
+        />
+        <button
+          className="px-2.5 py-1.5 rounded-md text-[12px] transition-colors hover:bg-white/10 flex-shrink-0"
+          style={{ background: "rgba(255,255,255,0.05)", color: C.fg2, border: `1px solid ${C.border}` }}
+          onClick={createKey}
+          disabled={!label.trim() || actions.create.isPending}
+          title="Create write key"
+        >
+          <Plus className="h-3 w-3" />
+        </button>
+      </div>
+
+      <div className="rounded-lg overflow-hidden" style={{ border: `1px solid ${C.border}` }}>
+        {(keys.data?.write_keys ?? []).length === 0 && (
+          <div className="px-3 py-3 text-[11px]" style={{ color: C.fg0 }}>
+            No write keys yet.
+          </div>
+        )}
+        {(keys.data?.write_keys ?? []).map((key, index) => (
+          <div
+            key={key.id}
+            className="flex items-center gap-3 px-3 py-2.5"
+            style={{ borderTop: index > 0 ? `1px solid ${C.border}` : undefined }}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12px]" style={{ color: key.revoked_at ? C.fg0 : C.fg3 }}>{key.label}</div>
+              <div className="mt-0.5 font-mono text-[10px]" style={{ color: C.fg0 }}>{key.key_prefix}...{key.key_suffix}</div>
+            </div>
+            {key.revoked_at ? (
+              <span className="text-[10px]" style={{ color: C.fg0 }}>revoked</span>
+            ) : (
+              <button
+                className="p-1 rounded hover:bg-white/10"
+                onClick={() => actions.revoke.mutate(key.id)}
+                title="Revoke"
+              >
+                <Trash2 className="h-3 w-3" style={{ color: C.fg0 }} />
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
     </SectionBlock>
   );
 }

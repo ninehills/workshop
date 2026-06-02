@@ -13,6 +13,7 @@ import {
 import { Activity, Bookmark, Search, Settings } from "lucide-react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { RaindropLogo } from "./RaindropLogo";
+import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 export type Page = "runs" | "search" | "saved" | "settings";
 
@@ -75,6 +76,7 @@ function NavSidebarInner() {
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
+      <WorkspaceSwitcher expanded={expanded} />
       <SidebarContent>
         <SidebarGroup>
           <SidebarGroupContent>

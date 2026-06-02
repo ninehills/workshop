@@ -14,6 +14,7 @@ import { RunsPage } from "./pages/RunsPage";
 import { SearchPage } from "./pages/SearchPage";
 import { SavedPage } from "./pages/SavedPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { PasswordGate } from "./components/PasswordGate";
 import { sendWorkshopMessage, useWorkshopConnected } from "./hooks/use-workshop-ws";
 import { useAgentUiCommands } from "./hooks/use-agent-ui-commands";
 import { runPath } from "./utils/navigation";
@@ -95,7 +96,7 @@ function AppLayout() {
 export const router = createBrowserRouter([
   {
     path: "/",
-    element: <AppLayout />,
+    element: <PasswordGate><AppLayout /></PasswordGate>,
     children: [
       { index: true, element: <Navigate to="/runs" replace /> },
       { path: "runs", element: <RunsPage /> },

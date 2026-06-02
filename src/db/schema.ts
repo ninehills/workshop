@@ -1,10 +1,44 @@
 import { asc, desc, sql } from "drizzle-orm";
-import { index, integer, real, sqliteTable, sqliteView, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, real, sqliteTable, sqliteView, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+export const DEFAULT_WORKSPACE_ID = "ws_default";
+
+export const workspaces = sqliteTable(
+  "workspaces",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    created_at: integer("created_at").notNull(),
+    updated_at: integer("updated_at").notNull(),
+  },
+  (table) => [index("idx_workspaces_created_at").on(table.created_at)],
+);
+
+export const workspace_write_keys = sqliteTable(
+  "workspace_write_keys",
+  {
+    id: text("id").primaryKey(),
+    workspace_id: text("workspace_id").notNull().references(() => workspaces.id),
+    label: text("label").notNull(),
+    key_hash: text("key_hash").notNull(),
+    key_prefix: text("key_prefix").notNull(),
+    key_suffix: text("key_suffix").notNull(),
+    revoked_at: integer("revoked_at"),
+    created_at: integer("created_at").notNull(),
+    last_used_at: integer("last_used_at"),
+  },
+  (table) => [
+    uniqueIndex("idx_write_keys_hash").on(table.key_hash),
+    index("idx_write_keys_workspace").on(table.workspace_id),
+    index("idx_write_keys_active").on(table.workspace_id, table.revoked_at),
+  ],
+);
 
 export const runs = sqliteTable(
   "runs",
   {
     id: text("id").primaryKey(),
+    workspace_id: text("workspace_id").notNull().default(DEFAULT_WORKSPACE_ID).references(() => workspaces.id),
     event_id: text("event_id"),
     name: text("name"),
     event_name: text("event_name"),
@@ -15,6 +49,8 @@ export const runs = sqliteTable(
     metadata: text("metadata"),
   },
   (table) => [
+    index("idx_runs_workspace_last_updated").on(table.workspace_id, table.last_updated_at),
+    index("idx_runs_workspace_event_id").on(table.workspace_id, table.event_id).where(sql`${table.event_id} IS NOT NULL`),
     index("idx_runs_last_updated").on(table.last_updated_at),
     index("idx_runs_event_id").on(table.event_id).where(sql`${table.event_id} IS NOT NULL`),
   ],
@@ -50,6 +86,7 @@ export const live_events = sqliteTable(
   "live_events",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
+    workspace_id: text("workspace_id").notNull().default(DEFAULT_WORKSPACE_ID).references(() => workspaces.id),
     trace_id: text("trace_id").notNull(),
     span_id: text("span_id"),
     type: text("type").notNull(),
@@ -57,11 +94,15 @@ export const live_events = sqliteTable(
     timestamp: integer("timestamp").notNull(),
     metadata: text("metadata"),
   },
-  (table) => [index("idx_live_trace").on(table.trace_id, table.timestamp)],
+  (table) => [
+    index("idx_live_trace").on(table.trace_id, table.timestamp),
+    index("idx_live_events_workspace_trace").on(table.workspace_id, table.trace_id, table.timestamp),
+  ],
 );
 
 export const saved_run_cache = sqliteTable("saved_run_cache", {
   id: text("id").primaryKey(),
+  workspace_id: text("workspace_id").notNull().default(DEFAULT_WORKSPACE_ID).references(() => workspaces.id),
   data: text("data").notNull(),
 });
 
@@ -69,6 +110,7 @@ export const saved_events = sqliteTable(
   "saved_events",
   {
     id: text("id").primaryKey(),
+    workspace_id: text("workspace_id").notNull().default(DEFAULT_WORKSPACE_ID).references(() => workspaces.id),
     event_name: text("event_name").notNull(),
     user_id: text("user_id"),
     convo_id: text("convo_id"),
@@ -84,15 +126,24 @@ export const saved_events = sqliteTable(
   },
   (table) => [
     index("idx_saved_events_saved_at").on(desc(table.saved_at)),
+    index("idx_saved_events_workspace_saved_at").on(table.workspace_id, desc(table.saved_at)),
     index("idx_saved_events_folder").on(table.folder),
   ],
 );
 
-export const saved_folders = sqliteTable("saved_folders", {
-  name: text("name").primaryKey(),
-  color: text("color").notNull(),
-  created_at: integer("created_at").notNull(),
-});
+export const saved_folders = sqliteTable(
+  "saved_folders",
+  {
+    workspace_id: text("workspace_id").notNull().default(DEFAULT_WORKSPACE_ID).references(() => workspaces.id),
+    name: text("name").notNull(),
+    color: text("color").notNull(),
+    created_at: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.name] }),
+    index("idx_saved_folders_workspace").on(table.workspace_id, table.name),
+  ],
+);
 
 export const sessions = sqliteTable(
   "sessions",
@@ -127,6 +178,7 @@ export const annotations = sqliteTable(
   "annotations",
   {
     id: text("id").primaryKey(),
+    workspace_id: text("workspace_id").notNull().default(DEFAULT_WORKSPACE_ID).references(() => workspaces.id),
     run_id: text("run_id").notNull(),
     span_id: text("span_id"),
     kind: text("kind", { enum: ["issue", "good", "note"] }).notNull(),
@@ -136,12 +188,14 @@ export const annotations = sqliteTable(
   },
   (table) => [
     index("idx_annotations_run").on(table.run_id),
+    index("idx_annotations_workspace_run").on(table.workspace_id, table.run_id),
     index("idx_annotations_span").on(table.span_id).where(sql`${table.span_id} IS NOT NULL`),
   ],
 );
 
 export const runs_with_hints = sqliteView("runs_with_hints", {
   id: text("id"),
+  workspace_id: text("workspace_id"),
   event_id: text("event_id"),
   name: text("name"),
   event_name: text("event_name"),

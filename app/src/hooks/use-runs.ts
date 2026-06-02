@@ -6,38 +6,45 @@ import {
   normalizeRunDetail,
   type NormalizedRunDetailData,
 } from "../api/runs";
+import { useActiveWorkspaceId } from "./use-workspaces";
 
 export function useRuns() {
+  const workspaceId = useActiveWorkspaceId();
   return useQuery({
-    queryKey: ["runs"],
+    queryKey: ["runs", workspaceId],
     queryFn: listRuns,
+    enabled: !!workspaceId,
   });
 }
 
 export function useRunDetail(runId: string | null | undefined, initialData?: NormalizedRunDetailData) {
+  const workspaceId = useActiveWorkspaceId();
   return useQuery({
-    queryKey: ["run-detail", runId],
+    queryKey: ["run-detail", workspaceId, runId],
     queryFn: async () => normalizeRunDetail(await getRunDetail(runId!)),
-    enabled: !!runId && !initialData,
+    enabled: !!workspaceId && !!runId && !initialData,
     initialData,
   });
 }
 
 export function useConversationRuns(convoId: string | null | undefined) {
+  const workspaceId = useActiveWorkspaceId();
   return useQuery({
-    queryKey: ["conversation-runs", convoId],
+    queryKey: ["conversation-runs", workspaceId, convoId],
     queryFn: () => listConversationRuns(convoId!),
-    enabled: !!convoId,
+    enabled: !!workspaceId && !!convoId,
   });
 }
 
 export function useConversationDetail(convoId: string | null | undefined) {
+  const workspaceId = useActiveWorkspaceId();
   const runsQuery = useConversationRuns(convoId);
   const runs = runsQuery.data ?? [];
   const detailQueries = useQueries({
     queries: runs.map((run) => ({
-      queryKey: ["run-detail", run.id],
+      queryKey: ["run-detail", workspaceId, run.id],
       queryFn: async () => normalizeRunDetail(await getRunDetail(run.id)),
+      enabled: !!workspaceId,
     })),
   });
 
